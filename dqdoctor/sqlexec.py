@@ -12,17 +12,58 @@ an exactly-one-row/one-column result contract.
 from __future__ import annotations
 
 import threading
+import time
 from typing import Any
+
+
+def _mysql_timeouts(con):
+    """MySQL can return a scalar on interruption. Inspect this session only."""
+    con.query_count += 1
+    row = con._raw.exec_driver_sql(
+        "SHOW SESSION STATUS WHERE Variable_name = 'Max_execution_time_exceeded'"
+    ).one()
+    return int(row[1])
 
 
 def run_operator_query(con, statement: str, timeout: float) -> Any:
     """Run one validated operator statement; return its single scalar."""
     if con.backend == "duckdb":
         return _duckdb_scalar(con, statement, timeout)
-    con.set_statement_timeout(timeout)
-    # SQLAlchemy native driver passthrough (no ORM text() templating).
-    with con._raw.begin_nested(), con._raw.exec_driver_sql(statement) as result:
-        return _one_scalar(result.fetchmany(2))
+    # Limit parameter interpretation to our own SQL. Operator statements can
+    # legitimately contain percent signs in LIKE patterns and modulo expressions.
+    from sqlalchemy.exc import DBAPIError
+
+    raw = con._raw
+    pg = con.backend == "postgresql"
+    prior = raw.exec_driver_sql(
+        "SHOW statement_timeout" if pg else "SELECT @@SESSION.max_execution_time"
+    ).scalar_one()
+    try:
+        with raw.begin_nested():
+            timeouts = None if pg else _mysql_timeouts(con)
+            con.set_statement_timeout(timeout)
+            con.query_count += 1
+            started = time.perf_counter()
+            with raw.exec_driver_sql(
+                statement, execution_options={"no_parameters": True, "stream_results": True},
+            ) as result:
+                rows = result.fetchmany(2)
+            # Some interrupted MySQL expressions yield a numeric sentinel
+            # instead of an exception. Never treat a late value as a verdict.
+            elapsed = time.perf_counter() - started
+            if elapsed >= timeout or (not pg and _mysql_timeouts(con) > timeouts):
+                raise TimeoutError(f"query exceeded {timeout:g}s timeout")
+            return _one_scalar(rows)
+    except DBAPIError as exc:
+        code = getattr(exc.orig, "sqlstate", None)
+        if code == "57014" or exc.orig.args[:1] == (3024,):
+            raise TimeoutError(f"query exceeded {timeout:g}s timeout") from exc
+        raise
+    finally:
+        if pg:
+            raw.exec_driver_sql("SELECT set_config('statement_timeout', %s, true)", (prior,))
+        else:
+            raw.exec_driver_sql("SET SESSION max_execution_time = %s", (prior,))
 
 
 def _duckdb_scalar(con, statement: str, timeout: float) -> Any:
@@ -43,8 +84,10 @@ def _duckdb_scalar(con, statement: str, timeout: float) -> Any:
     worker = threading.Thread(target=_worker, daemon=True)
     worker.start()
     if not done.wait(timeout):
-        cursor.interrupt()
-        raise TimeoutError(f"query exceeded {timeout:.0f}s timeout")
+        if not done.is_set():
+            cursor.interrupt()
+            done.wait(1.0)
+        raise TimeoutError(f"query exceeded {timeout:g}s timeout")
     if "error" in outcome:
         raise outcome["error"]
     return _one_scalar(outcome["rows"])

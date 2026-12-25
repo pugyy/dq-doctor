@@ -11,21 +11,21 @@ body:
     attributes:
       label: dq-doctor version
       description: Run `pip show dq-doctor` to find the version.
-      placeholder: "0.7.1"
+      placeholder: "1.1.0"
     validations:
       required: true
   - type: input
     id: python-version
     attributes:
       label: Python version
-      placeholder: "3.11"
+      placeholder: "3.12"
     validations:
       required: true
   - type: input
     id: database
     attributes:
       label: Database backend
-      description: DuckDB, PostgreSQL, or MySQL?
+      description: Include the database version or the input file format.
       placeholder: "DuckDB"
     validations:
       required: true
@@ -33,7 +33,7 @@ body:
     id: command
     attributes:
       label: Command you ran
-      description: The exact dqdoctor command that caused the issue.
+      description: Share a minimal command using an alias or a placeholder for the connection URL.
       render: bash
     validations:
       required: true
@@ -41,7 +41,7 @@ body:
     id: output
     attributes:
       label: Error output
-      description: Paste the full traceback or error message.
+      description: Remove credentials, private paths, real data and client identifiers first.
       render: bash
     validations:
       required: true

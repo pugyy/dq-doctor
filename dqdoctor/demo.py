@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import shutil
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import duckdb
 
@@ -12,38 +14,27 @@ DIRTY_SEED_PATH = _DATA_DIR / "dirty_seed.sql"
 
 
 def create_demo_db(db_path: str | Path | None = None) -> Path:
-    db_path = Path(db_path) if db_path else Path("demo.duckdb")
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-
-    if db_path.exists():
-        db_path.replace(db_path.with_name(db_path.name + ".bak"))
-
-    seed_sql = SEED_SQL_PATH.read_text(encoding="utf-8")
-
-    con = duckdb.connect(str(db_path))
-    try:
-        con.execute(seed_sql)
-    finally:
-        con.close()
-
-    return db_path
+    return _build(Path(db_path or "demo.duckdb"), SEED_SQL_PATH)
 
 
 def create_dirty_db(db_path: str | Path | None = None) -> Path:
-    db_path = Path(db_path) if db_path else Path("dirty.duckdb")
+    return _build(Path(db_path or "dirty.duckdb"), DIRTY_SEED_PATH)
+
+
+def _build(db_path: Path, seed_path: Path) -> Path:
+    """Fully build the new database before touching the existing one."""
+    seed = seed_path.read_text(encoding="utf-8")
     db_path.parent.mkdir(parents=True, exist_ok=True)
-
-    if db_path.exists():
-        db_path.replace(db_path.with_name(db_path.name + ".bak"))
-
-    seed_sql = DIRTY_SEED_PATH.read_text(encoding="utf-8")
-
-    con = duckdb.connect(str(db_path))
-    try:
-        con.execute(seed_sql)
-    finally:
-        con.close()
-
+    with TemporaryDirectory(dir=db_path.parent) as temp:
+        staged = Path(temp) / "demo.duckdb"
+        with duckdb.connect(str(staged)) as con:
+            con.execute(seed)
+            con.execute("CHECKPOINT")
+        if db_path.exists():
+            backup = Path(temp) / "previous.bak"
+            shutil.copy2(db_path, backup)
+            backup.replace(db_path.with_name(db_path.name + ".bak"))
+        staged.replace(db_path)
     return db_path
 
 

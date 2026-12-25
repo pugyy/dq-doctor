@@ -1,88 +1,33 @@
 # Contributing to dq-doctor
 
-Thanks for your interest! Here's how to get started.
+## Local development
 
-## Setup
+Use Python 3.12 or later and an isolated environment.
 
 ```bash
-git clone https://github.com/pugyy/dq-doctor.git
-cd dq-doctor
 python -m pip install -e ".[dev,sql,dashboard,mcp]"
+python -m ruff check dqdoctor tests
+python -m pytest -q
 ```
 
-Python **3.12+** is required.
+The default suite includes DuckDB, file batches, contracts, CLI, reports and adapter tests. Tests for absent services or optional extras can skip. Fixtures use pytest-managed temporary directories. Keep generated data and test credentials outside the checkout.
 
-## Development Workflow
+## SQL integration
 
-1. Create a branch: `git checkout -b feature/my-feature`
-2. Make changes
-3. Run tests: `pytest tests/ -q`
-4. Run lint: `ruff check dqdoctor/ tests/`
-5. Commit and push
-6. Open a Pull Request
+Use **disposable test databases**. Fixtures create and drop tables, exercise database selection and require an administrative MySQL account for a second test database. Never point these variables at a production database.
 
-## Running Tests
+Configure `DQTEST_PG`, `DQTEST_MYSQL` and `DQTEST_MYSQL_ADMIN` in the test environment. Each is a full URL. Set `DQ_LIVE_REQUIRED=1` so missing settings or unavailable services fail the job. Then run the integration subset.
 
 ```bash
-pytest tests/ -q    # 216 passed, 11 skipped locally (227 collected)
+python -m pytest tests/test_backends.py tests/test_live_backends.py tests/test_backend_resilience.py -v --no-cov
 ```
 
-Tests use `tmp_path` / `tmp_root` fixtures for isolated DuckDB databases.
-The `[sql]`, `[dashboard]` and `[mcp]` extras are needed for the full suite;
-without them, those tests skip or fail explicitly.
+The repository [CI workflow](.github/workflows/ci.yml) defines its disposable PostgreSQL and MySQL services. It also checks the cross-platform CLI, output counts and a clean installation.
 
-Live PostgreSQL/MySQL tests are opt-in:
+## Review expectations
 
-```bash
-DQTEST_PG="postgresql://user:pass@host:5432/db" \
-DQTEST_MYSQL="mysql://user:pass@host:3306/db" \
-pytest tests/test_backends.py tests/test_live_backends.py -v --no-cov
-```
-
-## Code Style
-
-- Python 3.12+ compatible
-- `from __future__ import annotations` in all files
-- `ruff check dqdoctor/ tests/` should pass with zero errors
-- Keep SQL values bound; identifiers go through the quoting helpers
-- New behaviour needs a regression test
-
-## Project Structure
-
-```
-dqdoctor/          Main package
-  cli.py           Typer CLI commands
-  engine.py        CheckEngine, exit-code decision
-  contract.py      versioned contract and migration
-  profiling.py     batched table profiling
-  rulecheck.py     built-in rule execution
-  sqlrules.py      guarded operator SQL rules
-  datasources.py   URL/path/alias resolution and connections
-  outputs.py       HTML / JSON / JUnit writers
-  gate.py          scheduler-facing gate runner
-  mcp_server.py    stdio MCP server
-  exporters/       dbt/GX/Soda/Deequ/Markdown
-tests/             pytest tests
-docs/              Documentation
-```
-
-See [docs/architecture.md](docs/architecture.md) for details.
-
-## Reporting Issues
-
-- Open an issue at https://github.com/pugyy/dq-doctor/issues
-- Include: Python version, OS, command you ran, error message
-
-## Adding a New Rule
-
-1. Add the rule type and validation in `dqdoctor/rules.py`
-2. Add the checker in `dqdoctor/rulecheck.py` and register it in `_DISPATCH`
-3. Add tests under `tests/`
-4. Update `README.md` and `docs/architecture.md` supported-rule tables
-
-## Adding a New Export Format
-
-1. Create `dqdoctor/exporters/your_format.py` with `save(contract, path)`
-2. Register it in `dqdoctor/cli.py`
-3. Add export tests under `tests/`
-4. Update `docs/exporters.md`
+- Include a small reproducer that fails before the fix. Assert the quality verdict and error code, not only the console text.
+- Cover missing, empty and nullable inputs. Check that rule IDs stay stable and baseline exemptions cannot conceal regressions or execution errors.
+- Bind data values and quote identifiers through the connection helpers. Keep real rows, sample values and credentials out of fixtures, logs and issues.
+- If a contract, report or adapter changes, update the relevant [architecture](docs/architecture.md), [migration](docs/migration-1.0.md) or [export](docs/exporters.md) notes.
+- For packaging changes, run `python -m build` and install the resulting wheel in a clean environment. Run `dqdoctor doctor` and the [quickstart](README.md#quickstart) outside the source tree. Inspect both archives before release.

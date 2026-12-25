@@ -47,46 +47,66 @@ def list_tables(con) -> list[str]:
 
 
 def table_columns(con, table: str) -> list[dict]:
-    """Column metadata as [{"name": ..., "dtype": ...}, ...].
+    """Use the same scoped metadata for profile and contract checks."""
+    return catalog(con, table=table).get(table, [])
 
-    ``table`` (and the schema on SQL backends) are bound parameters.
-    """
-    if con.source_kind == "files":
-        result = con._raw.execute(
-            "SELECT column_name, data_type FROM information_schema.columns "
-            "WHERE table_name = ? ORDER BY ordinal_position",
-            (table,),
+
+def _type_metadata(dtype, length=None, precision=None, scale=None, unsigned=False):
+    # DuckDB includes literal ENUM members (including in nested types) in
+    # information_schema. Never expose them in profiles, contracts or LLM prompts.
+    if "ENUM(" in dtype.upper():
+        dtype = dtype.partition("(")[0].strip()
+    result = {"dtype": dtype}
+    kind = dtype.lower()
+    detailed = dtype
+    if kind in ("varchar", "char", "character varying", "character", "binary", "varbinary"):
+        if length is not None:
+            detailed = f"{dtype}({length})"
+    elif kind in ("decimal", "numeric") and precision is not None and scale is not None:
+        detailed = f"{dtype}({precision},{scale})"
+    if unsigned:
+        detailed += " unsigned"
+    if detailed != dtype:
+        result["declared_type"] = detailed
+    return result
+
+
+def catalog(con, table: str | None = None) -> dict[str, list[dict]]:
+    """Fetch column definitions in one statement per scope."""
+    con.query_count += 1
+    if con.backend == "duckdb":
+        sql = (
+            "SELECT table_name, column_name, data_type FROM information_schema.columns "
+            "WHERE table_schema = 'main' AND table_catalog = current_database() "
         )
-        rows = result.fetchall()
-    elif con.backend == "duckdb":
-        result = con._raw.execute(
-            "SELECT column_name, data_type FROM information_schema.columns "
-            "WHERE table_schema = 'main' AND table_name = ? "
-            "ORDER BY ordinal_position",
-            (table,),
-        )
-        rows = result.fetchall()
+        params = []
+        if table is not None:
+            sql += "AND table_name = ? "
+            params.append(table)
+        rows = con._raw.execute(sql + "ORDER BY table_name, ordinal_position", params).fetchall()
     else:
         from sqlalchemy import text
 
-        if con.backend == "mysql":
-            result = con._raw.execute(
-                text(
-                    "SELECT column_name, data_type FROM information_schema.columns "
-                    "WHERE table_schema = DATABASE() AND table_name = :table "
-                    "ORDER BY ordinal_position"
-                ),
-                {"table": table},
-            )
+        params = {}
+        sql = (
+            "SELECT table_name, column_name, data_type, character_maximum_length, "
+            "numeric_precision, numeric_scale"
+        )
+        if con.backend == "postgresql":
+            sql += " FROM information_schema.columns WHERE table_schema = :schema "
+            params["schema"] = con.sql_schema
         else:
-            result = con._raw.execute(
-                text(
-                    "SELECT column_name, data_type FROM information_schema.columns "
-                    "WHERE table_schema = :schema AND table_name = :table "
-                    "ORDER BY ordinal_position"
-                ),
-                {"schema": con.sql_schema, "table": table},
+            sql += (
+                ", (data_type IN ('int', 'bigint', 'smallint', 'mediumint', 'tinyint', "
+                "'decimal', 'float', 'double') AND LOCATE('unsigned', column_type) > 0) "
+                "FROM information_schema.columns WHERE table_schema = DATABASE() "
             )
-        rows = result.fetchall()
-    con.query_count += 1
-    return [{"name": r[0], "dtype": r[1]} for r in rows]
+        if table is not None:
+            sql += "AND table_name = :table "
+            params["table"] = table
+        rows = con._raw.execute(text(sql + "ORDER BY table_name, ordinal_position"), params).all()
+    tables = {}
+    for table_name, name, *metadata in rows:
+        info = {"name": name, **_type_metadata(*metadata)}
+        tables.setdefault(table_name, []).append(info)
+    return tables

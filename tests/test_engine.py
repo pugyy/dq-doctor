@@ -81,7 +81,7 @@ def test_score_is_severity_weighted(clean_db):
 def test_skips_excluded_from_score(clean_db):
     contract = _contract("orders", [
         RuleSpec(id="nn:a", type="not_null", column="order_id", severity="high"),
-        RuleSpec(id="bad", type="freshness", column="order_id",
+        RuleSpec(id="bad", type="freshness", column="order_id", enabled=False,
                  params={"max_age_hours": 1}, severity="high"),
     ])
     outcome = _engine(clean_db).run(tables=["orders"], contract=contract)

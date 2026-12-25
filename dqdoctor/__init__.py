@@ -1,4 +1,4 @@
-"""dq-doctor: one command to profile tables, fix a data quality contract,
+"""dq-doctor: one command to profile tables, pin a data quality contract,
 and gate new data batches.
 
 Single source of truth for the version is package metadata (pyproject.toml).

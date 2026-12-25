@@ -9,6 +9,7 @@ security review - they are replaced with shape descriptors.
 from __future__ import annotations
 
 import hashlib
+import math
 from datetime import date, datetime, time
 from decimal import Decimal
 from typing import Any
@@ -41,6 +42,8 @@ def redact_scalar(value: Any, include_samples: bool = False) -> Any:
     """
     if include_samples or value is None:
         return value
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)
     if isinstance(value, bool | int | float | Decimal | date | datetime | time):
         return value
     if isinstance(value, str | bytes | bytearray):

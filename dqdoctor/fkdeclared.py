@@ -39,7 +39,8 @@ def _declared_duckdb(con) -> list[FKRelationship]:
         "SELECT table_name, constraint_column_names, referenced_table, "
         "referenced_column_names "
         "FROM duckdb_constraints() "
-        "WHERE constraint_type = 'FOREIGN KEY' AND database_name = current_database()"
+        "WHERE constraint_type = 'FOREIGN KEY' AND database_name = current_database() "
+        "AND schema_name = 'main'"
     ).fetchall()
     out: list[FKRelationship] = []
     for table, cols, ref_table, ref_cols in rows:
@@ -47,19 +48,15 @@ def _declared_duckdb(con) -> list[FKRelationship]:
             continue
         out.append(
             FKRelationship(
-                from_table=_strip_schema(table),
+                from_table=str(table),
                 from_columns=[str(c) for c in (cols or [])],
-                to_table=_strip_schema(str(ref_table)),
+                to_table=str(ref_table),
                 to_columns=[str(c) for c in (ref_cols or [])],
                 declared=True,
                 confidence=1.0,
             )
         )
     return out
-
-
-def _strip_schema(name: str) -> str:
-    return str(name).split(".")[-1] if "." in str(name) else str(name)
 
 
 def _declared_sqla(con) -> list[FKRelationship]:

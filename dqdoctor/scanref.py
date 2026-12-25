@@ -1,11 +1,7 @@
-"""Sampled scan references.
+"""Use a bound LIMIT for first-N samples on every backend.
 
-DuckDB DDL/query SAMPLE clauses cannot take bound parameters on any of the
-supported engines, so 1.0 samples with a deterministic first-N slice:
-``(SELECT * FROM t LIMIT ?)`` with the limit bound as a parameter. That is
-portable (DuckDB/PostgreSQL/MySQL), reproducible, and keeps values out of
-SQL text. The fragment embeds only a quoted, allowlist-validated table
-reference and a fixed LIMIT literal.
+There is no ORDER BY, so the selected rows can vary. Samples are for
+exploration only. Contract verification always uses the full scan.
 """
 from __future__ import annotations
 
@@ -28,7 +24,7 @@ def sampled_scan(con, qt: str, limit: int) -> ScanRef:
     if con.backend == "duckdb":
         fragment = "(SELECT * FROM " + qt + " LIMIT ?)"
     else:
-        fragment = "(SELECT * FROM " + qt + " LIMIT :n)"
+        fragment = "(SELECT * FROM " + qt + " LIMIT :n) AS dq_sample"
     return ScanRef(fragment=fragment, params=[int(limit)])
 
 

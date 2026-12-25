@@ -1,0 +1,3 @@
+# Identical package sources and reports on Windows and Linux.
+* text=auto eol=lf
+*.png binary

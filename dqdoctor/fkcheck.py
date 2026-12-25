@@ -12,123 +12,113 @@ from dqdoctor.fkdeclared import FKPlan, FKRelationship
 from dqdoctor.models import FKIssue
 
 
-def build_plan(con, include_heuristic: bool = True) -> FKPlan:
-    """Assemble the run-once FK plan: declared first, heuristics appended."""
+def build_plan(
+    con, include_heuristic: bool = True, *, schemas=None, selected=None, contract=None,
+) -> FKPlan:
+    """Prefer declared relationships and only gate outgoing links in scope."""
     from dqdoctor.fkdeclared import declared_foreign_keys
 
-    relationships = declared_foreign_keys(con)
+    declared = declared_foreign_keys(con)
+    relationships = []
+    seen = set()
+    for rel in declared:
+        key = (rel.from_table, tuple(rel.from_columns), rel.to_schema,
+               rel.to_table, tuple(rel.to_columns))
+        if key not in seen and (selected is None or rel.from_table in selected):
+            seen.add(key)
+            relationships.append(rel)
     notes = [f"declared relationships: {len(relationships)}"]
     if include_heuristic:
-        added = 0
-        known = {
-            (r.from_table, tuple(r.from_columns), r.to_table, tuple(r.to_columns), r.to_schema)
-            for r in relationships
+        pinned = {
+            (table, column)
+            for table, tr in (contract.tables.items() if contract else [])
+            for rule in tr.rules if rule.enabled and rule.type == "foreign_key"
+            for column in rule.params.get("columns", []) if isinstance(column, str)
         }
-        for cand in heuristic_candidates(con):
-            key = (cand.from_table, tuple(cand.from_columns),
-                   cand.to_table, tuple(cand.to_columns), cand.to_schema)
-            if key not in known:
-                relationships.append(cand)
-                added += 1
-        notes.append(f"heuristic candidates added: {added}")
+        inferred = heuristic_candidates(
+            con, schemas=schemas, selected=selected, declared=declared, pinned=pinned
+        )
+        notes.append(f"heuristic candidates added: {len(inferred)}")
+        relationships.extend(inferred)
     return FKPlan(relationships=relationships, discovery_notes=notes)
 
 
-def heuristic_candidates(con) -> list[FKRelationship]:
-    """Candidate parents for ``*_id`` columns, name- or table-derived.
+def heuristic_candidates(
+    con, *, schemas=None, selected=None, declared=(), pinned=(),
+) -> list[FKRelationship]:
+    """Infer only unambiguous parent keys. Shared names alone do not imply an FK."""
+    from dqdoctor.queries import catalog
 
-    A column matches a target when either:
-    - the target has a column with the same name (``user_id -> users.user_id``),
-      or
-    - the column's stem names the target table and the target has a single
-      --column primary key (``parent_id -> parent.id`` / ``-> parents.id``).
-
-    Candidates are gated by type family equality and by target-key
-    uniqueness (an all-NULL target column is not a key), and the pair is
-    recorded once with the direction pointing at the unique key side.
-    """
-    from dqdoctor.queries import list_tables, table_columns
-
-    tables = list_tables(con)
-    schemas = {t: table_columns(con, t) for t in tables}
-    families = {
-        (t, col["name"]): _family(col["dtype"])
-        for t, cols in schemas.items() for col in cols
-    }
-    candidates: list[FKRelationship] = []
-    seen: set[tuple] = set()
-
-    for src in tables:
-        for col in schemas[src]:
+    if schemas is None:
+        schemas = catalog(con)
+    reserved = {(r.from_table, c) for r in declared for c in r.from_columns}
+    reserved.update(pinned)
+    targets = {}
+    for table, cols in schemas.items():
+        for col in cols:
+            name = col["name"].lower()
+            if name != "id" and not name.endswith("_id"):
+                continue
+            for stem in _table_stems(table):
+                key = (stem, name, _family(col["dtype"]))
+                targets.setdefault(key, []).append((table, col["name"]))
+    candidates = []
+    verified = {}
+    for src, cols in schemas.items():
+        if selected is not None and src not in selected:
+            continue
+        for col in cols:
             name = col["name"]
             lower = name.lower()
-            if lower == "id" or not lower.endswith("_id"):
+            if not lower.endswith("_id") or (src, name) in reserved:
                 continue
-            column_stems = _column_stems(lower)
-            for tgt in tables:
-                if tgt == src:
-                    continue
-                for tcol in schemas[tgt]:
-                    tname = tcol["name"].lower()
-                    same_name = tname == lower
-                    stem_matches_table = (
-                        tname == "id"
-                        and bool(column_stems & _table_stems(tgt))
-                    )
-                    if not (same_name or stem_matches_table):
-                        continue
-                    if families.get((src, name)) != families.get((tgt, tcol["name"])):
-                        continue  # int -> int, text -> text only
-                    if not _is_unique(con, tgt, tcol["name"]):
-                        continue  # target must look like a key
-                    key = tuple(sorted([
-                        (src, name), (tgt, tcol["name"]),
-                    ]))
-                    if key in seen:
-                        continue
-                    seen.add(key)
-                    candidates.append(
-                        FKRelationship(
-                            from_table=src, from_columns=[name],
-                            to_table=tgt, to_columns=[tcol["name"]],
-                            declared=False, confidence=0.6,
-                        )
-                    )
+            stem = lower[:-3]
+            if not stem or stem in _table_stems(src):
+                continue
+            family = _family(col["dtype"])
+            if family not in ("text", "int", "uuid"):
+                continue
+            matches = targets.get((stem, lower, family), []) or targets.get(
+                (stem, "id", family), []
+            )
+            if len(matches) != 1:
+                continue
+            tgt, key = matches[0]
+            if (tgt, key) in reserved:
+                continue
+            if (tgt, key) not in verified:
+                verified[tgt, key] = _is_unique(con, tgt, key)
+            if verified[tgt, key]:
+                candidates.append(FKRelationship(
+                    from_table=src, from_columns=[name],
+                    to_table=tgt, to_columns=[key], declared=False, confidence=0.6,
+                ))
     return candidates
 
 
 def _table_stems(table: str) -> set[str]:
-    """Accepted singular/plural forms of a table name for ``*_id`` matching."""
+    """Match users, dim_users and order_items without substring matches."""
     t = table.lower()
-    stems = {t}
-    if t.endswith("s"):
-        stems.add(t[:-1])
-    else:
-        stems.add(t + "s")
-    if t.endswith("es"):
-        stems.add(t[:-2])
+    stems = set()
+    for candidate in (t, t.partition("_")[2]):
+        if not candidate:
+            continue
+        stems.add(candidate)
+        if candidate.endswith("s"):
+            stems.add(candidate[:-1])
+        if candidate.endswith("ies"):
+            stems.add(candidate[:-3] + "y")
+        if candidate.endswith(("ses", "xes", "ches", "shes")):
+            stems.add(candidate[:-2])
     return stems
-
-
-def _column_stems(column_lower: str) -> set[str]:
-    """Candidate table names implied by an ``*_id`` column.
-
-    ``parent_id`` -> {parent, parents}; ``user_id`` -> {user, users};
-    ``order_item_id`` -> {order_item, order_items}. Shared-token names map
-    too, so ``parent_id`` also covers a ``parent``/``parents`` table.
-    """
-    stem = column_lower[: -len("_id")]
-    if not stem:
-        return set()
-    forms = {stem, stem + "s"}
-    if stem.endswith("s"):
-        forms.add(stem[:-1])
-    return forms
 
 
 def _family(dtype: str) -> str:
     d = dtype.strip().lower()
-    if d.startswith(("int", "bigint", "smallint", "tinyint", "hugeint")):
+    if d.split("(")[0] in {
+        "int", "integer", "bigint", "smallint", "tinyint", "hugeint", "mediumint",
+        "uinteger", "ubigint", "usmallint", "utinyint", "uhugeint",
+    }:
         return "int"
     if d.startswith(("varchar", "char", "text", "string")):
         return "text"
@@ -171,31 +161,23 @@ def check_relationship(con, rel: FKRelationship) -> FKIssue:
     predicate = "NOT EXISTS (SELECT 1 FROM " + qtgt + " t WHERE " + match + ")"
 
     con.query_count += 1
+    statement = (
+        "SELECT COUNT(*), COUNT(CASE WHEN " + predicate + " THEN 1 END) FROM "
+        + qsrc + " s WHERE " + not_null
+    )
     if con.backend == "duckdb":
-        total_row = con._raw.execute(
-            "SELECT COUNT(*) FROM " + qsrc + " s WHERE " + not_null
-        ).fetchone()
-        orphan_row = con._raw.execute(
-            "SELECT COUNT(*) FROM " + qsrc + " s WHERE " + not_null
-            + " AND " + predicate
-        ).fetchone()
+        total, orphans = con._raw.execute(statement).fetchone()
     else:
         from sqlalchemy import text
 
-        total_row = con._raw.execute(
-            text("SELECT COUNT(*) FROM " + qsrc + " s WHERE " + not_null)
-        ).fetchone()
-        orphan_row = con._raw.execute(
-            text("SELECT COUNT(*) FROM " + qsrc + " s WHERE " + not_null
-                 + " AND " + predicate)
-        ).fetchone()
+        total, orphans = con._raw.execute(text(statement)).fetchone()
     return FKIssue(
         from_table=rel.from_table,
         from_column="+".join(rel.from_columns),
         to_table=f"{rel.to_schema}.{rel.to_table}" if rel.to_schema else rel.to_table,
         to_column="+".join(rel.to_columns),
-        orphan_rows=orphan_row[0],
-        total_rows=total_row[0],
+        orphan_rows=orphans,
+        total_rows=total,
         declared=rel.declared,
     )
 
@@ -204,7 +186,7 @@ def _null_safe_match(con, rel: FKRelationship) -> str:
     """NULL-safe join predicate across backends (MySQL <=>, others IS NOT
     DISTINCT FROM) so composite keys with NULL parts match correctly."""
     parts = []
-    for src_c, tgt_c in zip(rel.from_columns, rel.to_columns, strict=False):
+    for src_c, tgt_c in zip(rel.from_columns, rel.to_columns, strict=True):
         s = "s." + con.quote_identifier(src_c)
         t = "t." + con.quote_identifier(tgt_c)
         if con.backend == "mysql":
@@ -215,4 +197,19 @@ def _null_safe_match(con, rel: FKRelationship) -> str:
 
 
 def check_all(con, plan: FKPlan) -> list[FKIssue]:
-    return [check_relationship(con, rel) for rel in plan.relationships]
+    from contextlib import nullcontext
+
+    issues = []
+    for rel in plan.relationships:
+        try:
+            with con._raw.begin_nested() if con.backend == "postgresql" else nullcontext():
+                issues.append(check_relationship(con, rel))
+        except Exception as exc:
+            issues.append(FKIssue(
+                from_table=rel.from_table, from_column="+".join(rel.from_columns),
+                to_table=f"{rel.to_schema}.{rel.to_table}" if rel.to_schema else rel.to_table,
+                to_column="+".join(rel.to_columns), declared=rel.declared,
+                orphan_rows=0, total_rows=0,
+                error=f"FK check failed ({type(exc).__name__})",
+            ))
+    return issues

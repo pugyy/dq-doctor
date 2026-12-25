@@ -49,7 +49,7 @@ INSERT INTO users VALUES
     (107, 'grace',   'grace@example.com',   'active',    'east',  CURRENT_TIMESTAMP - INTERVAL '8 days'),
     (108, 'heidi',   'heidi@example.com',   'suspended', 'north', CURRENT_TIMESTAMP - INTERVAL '5 days'),
     (109, 'ivan',    'ivan@example.com',    'active',    'south', CURRENT_TIMESTAMP - INTERVAL '3 days'),
-    (110, 'judy',    'judy@example.com',    'active',    'west',  CURRENT_TIMESTAMP - INTERVAL '1 day');
+    (110, 'judy',    'judy@example.com',    'active',    'west',  CURRENT_TIMESTAMP - INTERVAL '2 hours');
 
 CREATE TABLE IF NOT EXISTS products (
     product_id  INTEGER PRIMARY KEY,
@@ -71,4 +71,4 @@ INSERT INTO products VALUES
     (7,  'Laptop Sleeve',        'Accessories',    29.90, 300, 'on_sale',     CURRENT_TIMESTAMP - INTERVAL '15 days'),
     (8,  'Noise Cancelling Buds', 'Electronics',  199.00,  60, 'on_sale',     CURRENT_TIMESTAMP - INTERVAL '10 days'),
     (9,  'Ergonomic Chair',      'Furniture',     450.00,  20, 'discontinued', CURRENT_TIMESTAMP - INTERVAL '8 days'),
-    (10, 'Cable Organizer',      'Accessories',    15.90, 500, 'on_sale',     CURRENT_TIMESTAMP - INTERVAL '3 days');
+    (10, 'Cable Organizer',      'Accessories',    15.90, 500, 'on_sale',     CURRENT_TIMESTAMP - INTERVAL '4 hours');

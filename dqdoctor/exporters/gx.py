@@ -8,7 +8,9 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from dqdoctor import __version__
 from dqdoctor.contract import Contract
+from dqdoctor.storage import atomic_write
 
 
 def _expectation(rule) -> dict | None:
@@ -21,7 +23,7 @@ def _expectation(rule) -> dict | None:
     if rule.type == "accepted_values":
         return {"type": "expect_column_values_to_be_in_set",
                 "kwargs": {"column": rule.column,
-                           "value_set": list(rule.params.get("values", []))}}
+                           "value_set": [v for v in rule.params["values"] if v is not None]}}
     if rule.type == "range":
         kwargs = {"column": rule.column}
         if rule.params.get("min") is not None:
@@ -35,8 +37,6 @@ def _expectation(rule) -> dict | None:
                            "regex": rule.params.get("pattern", "")}}
     if rule.type == "row_count":
         if rule.params.get("exact") is not None:
-            if rule.params.get("min") is not None or rule.params.get("max") is not None:
-                return None
             return {"type": "expect_table_row_count_to_equal",
                     "kwargs": {"value": rule.params["exact"]}}
         kwargs = {}
@@ -56,17 +56,25 @@ def export_gx(contract: Contract) -> str:
         for rule in tr.rules:
             if not rule.enabled:
                 continue
+            if rule.type == "accepted_values" and rule.params.get("null_policy") == "fail":
+                expectations.append({
+                    "type": "expect_column_values_to_not_be_null",
+                    "kwargs": {"column": rule.column},
+                })
             exp = _expectation(rule)
             if exp is None:
                 unmapped.append(rule.id)
                 continue
             exp["meta"] = {"severity": rule.severity, "source": "dq-doctor"}
             expectations.append(exp)
+        unique = {}
+        for exp in expectations:
+            unique[json.dumps([exp["type"], exp["kwargs"]], sort_keys=True)] = exp
         suites.append({
             "name": f"{table}.suite",
-            "expectations": expectations,
+            "expectations": list(unique.values()),
             "meta": {
-                "generated_by": "dq-doctor 1.0",
+                "generated_by": f"dq-doctor {__version__}",
                 "unmapped_rule_ids": unmapped,
             },
         })
@@ -74,6 +82,4 @@ def export_gx(contract: Contract) -> str:
 
 
 def save(contract: Contract, out: Path) -> Path:
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(export_gx(contract), encoding="utf-8")
-    return out
+    return atomic_write(out, export_gx(contract))

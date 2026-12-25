@@ -26,9 +26,23 @@ def count_scan(con, scan: ScanRef) -> int:
 
 
 def aggregate(
-    con, scan: ScanRef, quoted_columns: list[tuple[str, str, bool]]
+    con, scan: ScanRef, quoted_columns: list[tuple[str, str, bool]], *, utc_columns=(),
 ) -> tuple[int, dict]:
-    """One aggregate SELECT for the whole table profile.
+    """Cap aggregate state and SELECT width on very wide tables."""
+    width = 32
+    merged = {}
+    total = None
+    for start in range(0, max(len(quoted_columns), 1), width):
+        rows, part = _aggregate_chunk(con, scan, quoted_columns[start:start + width], utc_columns)
+        if total is not None and rows != total:
+            raise ValueError("Table row count changed during profiling")
+        total = rows
+        merged.update(part)
+    return total, merged
+
+
+def _aggregate_chunk(con, scan, quoted_columns, utc_columns):
+    """One aggregate SELECT for a bounded group of columns.
 
     ``quoted_columns``: (column name, quoted identifier, want_min_max).
     Returns (row_count, {name: {"nonnull", "distinct", "min", "max"}}).
@@ -42,8 +56,13 @@ def aggregate(
         selects.append("COUNT(DISTINCT " + qc + ")")
         index += 2
         if want_min_max:
-            selects.append("MIN(" + qc + ")")
-            selects.append("MAX(" + qc + ")")
+            for function in ("MIN", "MAX"):
+                expr = function + "(" + qc + ")"
+                # Older DuckDB drivers require pytz when fetching TIMESTAMPTZ.
+                # Convert just the two aggregate results to UTC before fetching.
+                if name in utc_columns:
+                    expr = "timezone('UTC', " + expr + ")"
+                selects.append(expr)
             layout[name]["min"] = index
             layout[name]["max"] = index + 1
             index += 2
@@ -90,14 +109,26 @@ def distinct_values(con, qt: str, qc: str) -> list:
 
 
 def low_cardinality_values(con, qt: str, columns: list[tuple[str, str]]) -> dict:
-    """Fetch distinct values for low-cardinality columns, one query per column.
-
-    These extras only apply to columns whose distinct count is already known
-    to be small; the dominant cost (stats) is the single aggregate. Kept
-    explicit rather than folded into one statement so the SQL stays readable
-    and backend-portable across DuckDB/PostgreSQL/MySQL.
-    """
+    """Batch exact, ordered enumerations, preserving the driver-native types."""
+    if con.backend == "mysql":
+        # MySQL JSON aggregation coerces some SQL types. Keep native scalars.
+        return {name: distinct_values(con, qt, qc) for name, qc in columns}
+    function = "list" if con.backend == "duckdb" else "array_agg"
     result = {}
-    for name, qc in columns:
-        result[name] = distinct_values(con, qt, qc)
+    for start in range(0, len(columns), 32):
+        group = columns[start:start + 32]
+        selects = [
+            f"{function}(DISTINCT {qc} ORDER BY {qc}) FILTER (WHERE {qc} IS NOT NULL)"
+            for _, qc in group
+        ]
+        statement = "SELECT " + ", ".join(selects) + " FROM " + qt
+        con.query_count += 1
+        if con.backend == "duckdb":
+            row = con._raw.execute(statement).fetchone()
+        else:
+            from sqlalchemy import text
+
+            row = con._raw.execute(text(statement)).fetchone()
+        for (name, _), values in zip(group, row, strict=True):
+            result[name] = list(values or [])
     return result

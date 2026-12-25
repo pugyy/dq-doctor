@@ -1,179 +1,37 @@
-# dq-doctor 1.0 limitations
+# Operating limits and deployment checklist
 
-Honest statement of what is verified, what is approximate, and what is not
-covered, as of 1.0.9.
+## Before a production rollout
 
-## Verified (executed locally)
+- Start with a trusted reference. Review permitted categories, numeric ranges, time windows and expected parent keys. Run the approved contract against known good and known bad batches.
+- Put reviewed contracts and baselines under explicit change control. Give CI a read-only account and a job deadline. Capture JSON and JUnit even on exit 1 or 2.
+- Keep input batches immutable while checks run. Place reports in a separate directory. For parallel jobs use distinct output paths. Each file is replaced individually, so a run writing several reports is not a single filesystem transaction.
+- Run integration tests only on disposable databases. The fixtures create and remove tables and exercise schema selection. See [contributor setup](../CONTRIBUTING.md).
 
-- **DuckDB**: profiling, all built-in rules, SQL rules, declared + heuristic
-  FK, file sources (CSV/Parquet/JSON), sampling.
-- **MySQL 9.5 and PostgreSQL 16.2 (live servers)**: `tests/test_backends.py`
-  and `tests/test_live_backends.py` ran against real instances. Verified:
-  identical verdicts from `unique`/`accepted_values`/`range`; read-only
-  sessions rejecting writes; SQL rule scalar contracts; declared FK
-  direction (including the MySQL default-database case); reserved-word
-  table/column names (``order``, ``select``); `open(read_only=False)`
-  actually writable on PostgreSQL.
-- **Rule semantics**: nullable `unique`, empty-table `not_null`, SQL rule
-  returning 0, missing-parameter skips, suggestion-vs-pass separation.
-- **Sampling isolation**: `check --rules` always profiles the full table;
-  `--sample-rows` only affects explore mode. `ColumnProfile.stats_row_count`
-  records the counter's own denominator so a sampled count can never be
-  compared with a full-table row count (`tests/test_audit_sampling.py`).
-- **Exit codes**: 0/1/2, `--fail-on` x `--max-failures`, and execution
-  errors exiting 2 **without** `--ci` (`tests/test_audit_gate.py`).
-- **FK gating**: orphans gate with or without a baseline; a baseline only
-  exempts specific known pairs.
-- **Baseline**: exemption, deterioration still gating, errors never exempted.
-- **Reports**: numeric/temporal statistics stay readable, text min/max is
-  fingerprinted, no raw samples in JSON/HTML, HTML autoescape, credentials
-  redacted (userinfo **and** query parameters).
-- **Identifiers**: CJK names, hyphens and digit-leading names work
-  (quoted + escaped); control characters and double quotes are rejected.
-- **Windows console**: GBK output verified via subprocess test.
-- **Performance**: 40 integer columns = 2 queries; 1M rows x 4 columns =
-  3 queries. Text columns cost one extra `DISTINCT ... LIMIT` each, because
-  PII evidence needs sample values (`tests/test_perf.py`).
-- **Coverage**: ~84% line coverage, gated at 75% in `pyproject.toml`.
+## Scope and cost
 
-## Not verified in this environment
+Contract checks use all rows. A first-N exploration sample uses LIMIT without ORDER BY and may vary between reads. It does not supply a statistical estimate. Finding the full row count and checking independent relationships can still scan the source. For very large tables, expose a view containing only the batch that should be verified.
 
-- **CI**: GitHub Actions run `44136716589` passed all 8 jobs (Linux/Windows,
-  Python 3.12-3.14, PostgreSQL/MySQL integration, clean-wheel install) on the
-  v1.0.8 release commit.
-- **Live servers used for verification were local**: MySQL 9.5.0 and
-  embedded PostgreSQL 16.2 (pgserver) on loopback, selected through the
-  same `DQTEST_*` variables CI injects. Missing or unreachable servers
-  fail under `DQ_LIVE_REQUIRED=1`. MySQL `?schema=` is
-  verified against a real second database (`dqtest2`) created via
-  `DQTEST_MYSQL_ADMIN`.
-- **Python 3.15** is outside the current test matrix.
+The profiler computes exact distinct counts in column groups. More columns, high cardinality and many custom rules increase CPU, memory or scan cost. Native collation, numeric coercion, regex dialect and date handling can differ between backends. Performance tests guard query counts and correctness. Establish throughput targets with your own data.
 
-The demo contract was checked with dbt Core 1.12.7 and dbt-utils 1.4.1,
-loaded with GX 1.25.0, and scanned with Soda Core 3.5.6 on DuckDB 1.0.0.
-Soda's DuckDB adapter pins an older engine, so use a database file
-compatible with that engine when scanning.
+DuckDB databases are scoped to `main`. File sources use DuckDB's type and delimiter inference. Inferred types can change with content, especially all-null columns, numeric-looking strings and timestamps. When types must be stable, stage typed data or use Parquet. The file-change check compares identity, size and modification time on the selected inputs. It cannot detect all in-place edits or give files a transactional snapshot.
 
-## Known approximations
+## Rule interpretation
 
-### Sampling
+- Null-sensitive checks are explicit. Single and composite uniqueness skip incomplete keys. A `foreign_key` check verifies membership, and a separate `unique` or `unique_combination` check on the parent verifies uniqueness.
+- Inference looks for unambiguous compatible `*_id` references to nonempty parent keys. A plausible match can still be wrong. Pin reviewed links or turn off guesses. A new child value that cannot join to a pinned empty parent counts as an orphan.
+- `schema` checks column names and reported types, including common SQL character lengths and decimal dimensions. It does not compare default expressions, indexes, all type modifiers, column order or enum members. Use an explicit `accepted_values` rule for a business enumeration.
+- `freshness` evaluates the newest DATE or timestamp. Naive timestamps are local wall time. Ensure workers use the expected time zone and synchronized clocks. Future timestamps fail.
+- A baseline compares rule definitions, counts and available scalar evidence. It does not record row identities. Two batches can have the same number of failures on different rows. Use separate baselines for unrelated datasets. Removing a rule is a contract change. Review it with `validate --against`.
+- Scores summarize evaluated rules. An independent FK issue or execution error can block an otherwise high-scoring table. Integrations should inspect the exit code.
 
-`--sample-rows` profiles a deterministic **first-N slice**
-(`SELECT * FROM t LIMIT n`), not a random sample: portable across the three
-backends, reproducible, and value-free in SQL text, but biased on sorted or
-clustered tables. `SamplingInfo.random` is always `false` so consumers never
-assume otherwise.
+## Data exposure
 
-**Sampling never gates.** In contract mode (`check --rules`) the engine
-ignores `--sample-rows` entirely and profiles the full table; sampling is
-available only in explore mode, where nothing is verified. Additionally,
-every `ColumnProfile` records `stats_row_count` - the denominator its
-null/distinct counters were computed over - so a rule can never compare a
-sampled counter against a full-table row count.
+Reports omit raw samples and enumerations. Text extrema and extrema classified as sensitive are fingerprinted. Statistical values, identifiers, table and column names, datasource paths, hosts, rule IDs and numeric SQL results can remain visible. Short fingerprints permit equality comparisons and are unsuitable for anonymizing low-entropy values.
 
-### Heuristic foreign keys
+PII detection uses a small set of observations and name hints. Both false positives and misses are possible. Review generated contracts and exports before sharing them. An approved enum, range or operator query can itself convey business data. The optional LLM helper receives column metadata, which may also be sensitive.
 
-A `*_id` column is a candidate for a table whose name matches the column
-stem (`parent_id` -> `parents`, `user_id` -> `users`), or for a table with a
-column of the same name. Candidates are additionally gated by type family
-(int/text) and target-key uniqueness - an empty or all-NULL target column is
-**not** a key. They are marked `declared: false`, confidence 0.6, and
-participate in the gate like declared keys; disable with
-`CheckEngine(..., include_heuristic_fk=False)`.
+Use registered aliases with environment-provided SQL URLs. Restrict SQL permissions at the database. Operator SQL is trusted input with additional [guardrails](custom-sql-rules.md). File sources do not run operator SQL. The dashboard is a local report viewer without authentication. Keep it on loopback unless a separately secured service handles access. Keep MCP configuration files under trusted control.
 
-A column whose stem does not name its parent table (e.g. `parent_id` pointing
-at a table called `p`) is deliberately **not** guessed.
+## Integration boundaries
 
-### Timezone policy
-
-Naive timestamps are interpreted as **local wall-clock time** (the
-convention of most ETL-written `TIMESTAMP` columns); offset-bearing values
-are compared in the process timezone. A value more than a second in the
-future fails freshness explicitly.
-
-### PII detection
-
-Regex + column-name priors at a 50% match threshold over at most 10
-sampled values. It is a **triage aid**, not a compliance tool: short
-columns, obfuscated formats and non-CN formats are not covered. Findings
-are informational and do not affect the score.
-
-### SQL rules
-
-The operator's query is the product input and is not parameterizable. Two
-layers guard it:
-
-**Layer 1 - connection restriction (authoritative on DuckDB files).**
-DuckDB databases are opened with ``enable_external_access=false``. That is
-an engine-level block, not a keyword list: ``query_table``, ``glob``,
-replacement scans (``FROM 'file.parquet'``) and every ``read_*`` function
-fail with ``PermissionException``. It also blocks extension loading.
-
-**Layer 2 - shape policy (``sqlpolicy``).** Applied to every backend:
-
-- single statement, must start with ``SELECT``/``VALUES``/``WITH``;
-- no write keywords anywhere (blocks data-modifying CTEs such as
-  ``WITH d AS (DELETE ... RETURNING *) SELECT``);
-- no file/network reader functions - covers DuckDB ``read_*``/``glob``/
-  ``query_table`` **and** PostgreSQL ``pg_read_file``/``pg_ls_dir`` **and**
-  MySQL ``LOAD_FILE``;
-- no ``FROM 'literal'`` replacement scans;
-- string literals are removed *before* comments, so ``SELECT '--' ; DELETE``
-  cannot hide a second command.
-
-**Exception: file datasources (CSV/Parquet/JSON).** DuckDB views over files
-re-read the file on each query, so ``enable_external_access`` cannot be
-disabled there - it would block the datasource's own tables. A keyword
-policy cannot enumerate every read shape (``JOIN 'x.parquet'``, comma
-joins, ``parquet_metadata(...)``), so **SQL rules are refused outright on
-file datasources**: an enabled SQL rule produces an error explaining that regex /
-row_count / cross_field / range / accepted_values should be used instead.
-If you need SQL rules over files, materialize the file into a DuckDB
-database first (``dqdoctor`` then sees it as a normal table).
-
-**Residual risk.** SQL sessions are also read-only (PostgreSQL
-``default_transaction_read_only``, MySQL ``SET SESSION TRANSACTION READ
-ONLY``, DuckDB file read-only). MySQL applies the session setting to
-subsequent transactions. Use a database account with read permissions and
-reserve custom SQL rules for trusted contract authors. ``--sql-timeout``
-bounds supported custom SQL queries.
-
-### Credentials
-
-Datasources embedding credentials are **never persisted**: a contract
-stores the redacted form. Both forms are masked - userinfo
-(`postgresql://u:***@host/db`) and query parameters
-(`?password=***`), while non-secret parameters such as `sslmode=require`
-are kept so the reference stays descriptive. Pass the real URL with
-`--db`, or register an alias in `.dqdoctor.yml` and use the alias.
-
-Local paths are stored **absolute**, so a contract keeps resolving after
-being moved or read from another directory; relative paths inside a
-hand-written contract resolve against the contract's own directory.
-
-`.gitignore` covers `contract.yml`, `*.contract.yml` and `*.duckdb.bak`
-(the backup `demo --force` leaves behind).
-
-### Console encoding
-
-The CLI renders plain ASCII (`Console(emoji=False)`). Rich would otherwise
-turn a rule id such as `not_null:a` into an emoji glyph, which a GBK
-console cannot encode - the check would pass and the process would still
-exit 1 on `UnicodeEncodeError`. Verified with a GBK subprocess test
-(`tests/test_console_and_paths.py`).
-
-### Score
-
-Severity weights (1.0 / 0.5 / 0.25) and the linear pass-rate model are a
-policy choice, not a measurement. `skip`/`suggestion`/`error` rules do not
-enter the denominator; a table with no executed rules has no score.
-
-## Deliberately removed in 1.0
-
-- `correlate`, `lineage`, `fk` commands: heuristic-only correlation/lineage
-  are superseded by the FK plan; declared FK metadata is far more reliable.
-- `--llm-key` on `check`: LLM rule generation produced unvalidated
-  suggestions mixed into the check path. The contract is now the only
-  source of executed rules.
-- `--verbose-rules`: the contract file **is** the verbose view.
-- Top-level `rules:` in `.dqdoctor.yml`: replaced by the contract.
+The repository workflow covers multiple Python versions, SQL services and installation from a wheel. Consult the [actual run history](https://github.com/pugyy/dq-doctor/actions/workflows/ci.yml) for the revision you deploy. Export mappings cover a subset of native rules. Check unmapped IDs and run the downstream tool in your project. Full Airflow scheduling, Spark/Deequ execution, managed database services and external LLM endpoints require environment-specific verification.

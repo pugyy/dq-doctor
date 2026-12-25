@@ -4,8 +4,8 @@ Key 1.0 semantics:
 
 - ``RuleStatus`` is explicit (``pass/fail/skip/suggestion/error``); nothing is
   inferred from counters. An empty table with a ``not_null`` rule that ran is a
-  PASS, a custom SQL rule returning ``0`` is a real PASS, a rule with missing
-  params is a SKIP, and an unvalidated learned boundary is a SUGGESTION.
+  PASS, a custom SQL rule returning ``0`` is a real PASS, a disabled rule
+  is a SKIP, and an unvalidated learned boundary is a SUGGESTION.
 - Rule IDs are stable and scoped (``{type}:{column}`` by default); two rules on
   the same column must carry explicit distinct IDs.
 - Scores are optional: a table with no executed checks has ``score=None``.
@@ -14,12 +14,14 @@ Key 1.0 semantics:
 from __future__ import annotations
 
 from datetime import datetime
+from decimal import Decimal
 from enum import StrEnum
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
 Severity = Literal["high", "medium", "low"]
+BaselineChange = Literal["new", "changed", "worse", "known", "improved", "resolved"]
 
 
 class RuleStatus(StrEnum):
@@ -70,6 +72,7 @@ class SamplingInfo(BaseModel):
 class ColumnProfile(BaseModel):
     name: str
     dtype: str
+    declared_type: str | None = None
     null_count: int
     null_rate: float
     distinct_count: int
@@ -117,9 +120,18 @@ class RuleResult(BaseModel):
     message: str = ""
     source: str = "contract"
     # Baseline bookkeeping (filled by engine when a baseline is active).
+    baseline_change: BaselineChange | None = None
     exempted: bool = False
     exempt_reason: str = ""
     definition_hash: str = Field(default="", exclude=True)
+    # Failure categories and magnitudes are internal evidence for baseline matching.
+    failure_details: dict[str, Decimal] = Field(default_factory=dict, exclude=True)
+    baseline_failed_count: int | None = None
+    baseline_total_count: int | None = None
+    # Scalar checks can fail once even when the numeric miss has grown.
+    baseline_metric: str | None = None
+    baseline_value: Decimal | None = None
+    current_value: Decimal | None = None
 
     @property
     def executed(self) -> bool:
@@ -136,10 +148,13 @@ class FKIssue(BaseModel):
     declared: bool = False  # True = DB-declared or user-configured, False = heuristic
     sample_orphans_redacted: int = 0  # count only; raw values stay out of reports
     error: str = ""
+    baseline_change: BaselineChange | None = None
+    exempted: bool = False
+    baseline_orphan_rows: int | None = None
 
     @property
     def passed(self) -> bool:
-        return self.orphan_rows == 0
+        return not self.error and self.orphan_rows == 0
 
 
 class ScoreBreakdown(BaseModel):
@@ -170,14 +185,17 @@ class TableCheck(BaseModel):
 class GatePolicy(BaseModel):
     """Quality gate configuration; the engine evaluates it once, centrally."""
 
-    max_failures: int = 0
+    max_failures: int = Field(default=0, ge=0, strict=True)
     fail_on: Severity = "low"  # any failure at >= this severity trips the gate
     baseline_active: bool = False
 
 
 class CheckOutcome(BaseModel):
     schema_version: str = "1.0"
+    mode: Literal["contract", "explore", "unknown"] = "unknown"
     dqdoctor_version: str = ""
+    contract_fingerprint: str | None = None
+    duration_ms: int | None = None
     started_at: str = ""
     finished_at: str = ""
     datasource: str = ""  # redated display form

@@ -1,148 +1,174 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
 <head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>dq-doctor {{ outcome.schema_version }} Report</title>
-<style>
-  * { margin: 0; padding: 0; box-sizing: border-box; }
-  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-         background: #f5f7fa; color: #333; padding: 24px; }
-  .container { max-width: 1080px; margin: 0 auto; }
-  h1 { font-size: 22px; margin-bottom: 4px; }
-  h2 { font-size: 16px; margin: 24px 0 8px; }
-  .meta { color: #667; font-size: 13px; margin-bottom: 20px; }
-  .meta code { background: #eef1f5; padding: 1px 6px; border-radius: 4px; }
-  .card { background: #fff; border: 1px solid #e3e8ef; border-radius: 10px;
-          padding: 16px 20px; margin-bottom: 16px; }
-  table { width: 100%; border-collapse: collapse; font-size: 13px; }
-  th { text-align: left; color: #667; font-weight: 600; padding: 6px 8px;
-       border-bottom: 1px solid #e3e8ef; }
-  td { padding: 6px 8px; border-bottom: 1px solid #f0f3f7; vertical-align: top; }
-  .pass { color: #0a7d32; font-weight: 600; }
-  .fail { color: #c62828; font-weight: 600; }
-  .skip { color: #8a8f98; }
-  .suggestion { color: #0b6bcb; }
-  .error { color: #b71c1c; font-weight: 600; }
-  .exempt { color: #b8860b; }
-  .pill { display: inline-block; border-radius: 999px; padding: 1px 10px;
-          font-size: 12px; font-weight: 600; }
-  .pill.green { background: #e6f4ea; color: #0a7d32; }
-  .pill.red { background: #fdecea; color: #c62828; }
-  .pill.gray { background: #eef1f5; color: #556; }
-  .pill.na { background: #eef1f5; color: #99a; }
-  .score { font-size: 28px; font-weight: 700; }
-  .note { color: #8a8f98; font-size: 12px; margin-top: 4px; }
-  .pii { background: #fff8e1; border: 1px solid #f2e2a0; }
-  .src { color: #8a8f98; font-size: 12px; }
-</style>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>dq-doctor · {{ summary.verdict|title }} · {{ outcome.finished_at[:10] }}</title>
+<style>{% include "report.css" %}</style>
 </head>
+{% macro tr(en,zh) -%}<span lang="en">{{ en }}</span><span lang="zh">{{ zh }}</span>{%- endmacro %}
+{% set verdicts = {
+  'blocked':('Gate blocked','门禁未通过'), 'error':('Check incomplete','检查未完成'),
+  'passed':('Gate passed','门禁通过'), 'explored':('Data exploration','数据探索'),
+  'checked':('Checks complete','检查完成'), 'findings':('Issues found','发现问题'),
+  'unchecked':('No rules executed','未执行规则')} %}
+{% set labels = {
+  'pass':'通过','fail':'失败','error':'错误','suggestion':'建议','skip':'跳过',
+  'new':'新增','known':'已知','improved':'改善','worse':'恶化','resolved':'恢复',
+  'changed':'已变化','high':'高','medium':'中','low':'低','exempt':'已豁免'} %}
+{% macro pill(status) -%}
+<span class="pill {{status}}">{{ tr(status, labels.get(status, status)) }}</span>
+{%- endmacro %}
+{% macro delta(change, then, now, exempted, total_before=none, total_now=none) -%}
+{% if change %}{{ pill(change) }}{% if then is not none %}
+<code>{{ then }}{% if total_before %}/{{ total_before }}{% endif %} → {{ now }}{% if total_now %}/{{ total_now }}{% endif %}</code>
+{% endif %}{% else %}—{% endif %}
+{% if exempted %}{{ pill('exempt') }}{% endif %}
+{%- endmacro %}
+{% set p = outcome.gate_policy %}
 <body>
-<div class="container">
-  <h1>dq-doctor data quality report</h1>
-  <div class="meta">
-    contract v{{ outcome.schema_version }} &middot; generated {{ outcome.finished_at }}
-    &middot; datasource <code>{{ outcome.datasource }}</code>
-    &middot; dq-doctor {{ outcome.dqdoctor_version }}
-    {% if outcome.gate_policy %}&middot; gate: max-failures {{ outcome.gate_policy.max_failures }},
-    fail-on {{ outcome.gate_policy.fail_on }}{% endif %}
+<header>
+  <div class="wrap brand">
+    <svg viewBox="0 0 34 34" width="32" height="32" aria-hidden="true">
+      <rect width="34" height="34" rx="8" fill="#073b3b"/>
+      <path d="M5 18h6l4-10 5 18 3-8h6" fill="none" stroke="#83f7bc" stroke-width="2.6" stroke-linejoin="round"/>
+    </svg>
+    <b>dq-doctor</b><code>v{{outcome.dqdoctor_version}}</code>
+    <button type="button" id="lang" hidden>简体中文</button>
   </div>
-
-  {% for table in outcome.tables %}
-  <div class="card">
-    <h2 style="margin-top:0">
-      {{ table.table_name }}
-      {% if table.score is none %}
-        <span class="pill na">score n/a (no executed checks)</span>
-      {% elif table.score >= 80 %}
-        <span class="pill green">{{ table.score }}/100</span>
-      {% elif table.score >= 50 %}
-        <span class="pill gray">{{ table.score }}/100</span>
-      {% else %}
-        <span class="pill red">{{ table.score }}/100</span>
-      {% endif %}
-      <span class="note">score v{{ table.score_version }} &middot;
-        {{ table.profile.row_count }} rows &middot; {{ table.profile.columns|length }} columns
-        {% if table.profile.sampling.method == 'sample' %}
-          &middot; sampled: {{ table.profile.sampling.sample_size }}/{{ table.profile.sampling.row_count }} rows
-        {% endif %}
-      </span>
-    </h2>
-
-    {% if table.pii_findings %}
-    <div class="card pii">
-      <strong>PII findings</strong> (informational, not part of the score)
-      <table>
-        <tr><th>Column</th><th>Type</th><th>Evidence</th></tr>
-        {% for p in table.pii_findings %}
-        <tr><td>{{ p.column }}</td><td>{{ p.pii_type }}</td>
-            <td>{{ "%.0f"|format(p.matched_fraction * 100) }}% of {{ p.sample_size }} samples</td></tr>
-        {% endfor %}
-      </table>
+</header>
+<main class="wrap">
+  <section class="overview {{summary.verdict}}">
+    <div class="eyebrow">{{ tr("Data quality report","数据质量报告") }} <span> / </span>
+      {{ tr("Explore","探索") if outcome.mode == "explore" else tr("Contract","契约") if outcome.mode == "contract" else tr("Report","报告") }}</div>
+    <h1>{{ tr(*verdicts[summary.verdict]) }} <code>exit {{ summary.exit_code }}</code></h1>
+    <p class="source">{{ datasource }}</p>
+    <div class="facts">
+      <span>{{ outcome.finished_at[:19]|replace('T',' ') }} UTC</span>
+      {% if outcome.duration_ms is not none %}<span>{{ "{:,}".format(outcome.duration_ms) }} ms</span>{% endif %}
+      {% if outcome.contract_fingerprint %}<code title="{{outcome.contract_fingerprint}}">{{tr("Contract","契约")}} {{outcome.contract_fingerprint[:12]}}</code>{% endif %}
     </div>
-    {% endif %}
-
-    <table>
-      <tr><th>Rule</th><th>Status</th><th>Severity</th><th>Detail</th><th>Source</th></tr>
-      {% for r in table.rule_results %}
-      <tr>
-        <td><code>{{ r.rule_id }}</code></td>
-        <td class="{{ r.status.value }}{% if r.exempted %} exempt{% endif %}">
-          {{ r.status.value }}{% if r.exempted %} (baseline-exempted){% endif %}</td>
-        <td>{{ r.severity }}</td>
-        <td>{{ r.message }}</td>
-        <td class="src">{{ r.source }}</td>
-      </tr>
+    <div class="metrics">
+      {% for count,en,zh in [(summary.tables,"Tables","表"),(summary.rows,"Rows","行数"),(summary.executed,"Rules run","已执行规则"),
+           (summary.rules.fail,"Failed rules","失败规则"),(summary.orphan_relationships,"Open FK issues","未豁免外键异常"),(summary.errors,"Errors","执行错误")] %}
+      <div><b>{{ "{:,}".format(count) }}</b>{{ tr(en,zh) }}</div>
       {% endfor %}
-    </table>
-
-    {% if table.profile.columns %}
-    <h2>Column profile</h2>
-    <table>
-      <tr>
-        <th>Column</th><th>Type</th><th>Nulls</th><th>Distinct</th>
-        <th>Min</th><th>Max</th><th>Semantic</th><th>PII</th>
-      </tr>
-      {% for c in table.profile.columns %}
-      <tr>
-        <td><code>{{ c.name }}</code></td>
-        <td>{{ c.dtype }}</td>
-        <td>{{ "%d (%.1f%%)"|format(c.null_count, c.null_rate * 100) }}</td>
-        <td>{{ c.distinct_count }}</td>
-        <td>{{ redact(c.min_value) if c.min_value is not none else "-" }}</td>
-        <td>{{ redact(c.max_value) if c.max_value is not none else "-" }}</td>
-        <td>{{ c.inferred_semantic_type }}</td>
-        <td>{% if c.pii_type %}<span class="fail">{{ c.pii_type }}</span>{% else %}-{% endif %}</td>
-      </tr>
-      {% endfor %}
-    </table>
-    <div class="note">Text min/max values are fingerprinted; numeric and
-    temporal ranges are shown as-is. Sample values are never serialized.</div>
-    {% endif %}
-  </div>
-  {% endfor %}
-
-  {% if outcome.fk_issues %}
-  <div class="card">
-    <h2 style="margin-top:0">Referential integrity (each relationship counted once)</h2>
-    <table>
-      <tr><th>Relationship</th><th>Source</th><th>Orphans</th></tr>
-      {% for fk in outcome.fk_issues %}
-      <tr>
-        <td><code>{{ fk.from_table }}.{{ fk.from_column }} &rarr; {{ fk.to_table }}.{{ fk.to_column }}</code></td>
-        <td>{{ 'declared' if fk.declared else 'heuristic' }}</td>
-        <td class="{{ 'pass' if fk.orphan_rows == 0 else 'fail' }}">
-          {{ fk.orphan_rows }}/{{ fk.total_rows }}
-          {% if fk.error %}<span class="error">{{ fk.error }}</span>{% endif %}
-        </td>
-      </tr>
-      {% endfor %}
-    </table>
+    </div>
+    <div class="policy">
+      {% if outcome.mode == "explore" %}
+      <span>{{ tr("Suggestions are unverified. Only referential integrity can block this run.", "建议尚未验证。本次仅参照完整性参与质量门禁。") }}</span>
+      {% endif %}
+      {% if p %}
+      <span>{{ tr("Threshold","严重级阈值") }} <b>{{ tr(p.fail_on,labels[p.fail_on]) }}</b></span>
+      <span>{{ tr("Counted failures","计入失败") }} <b>{{summary.participating_failures}}</b></span>
+      <span>{{ tr("Allowed","容忍数") }} <b>{{p.max_failures}}</b></span>
+      {% else %}<span>{{tr("CI gate off","未启用 CI 门禁")}}</span>{% endif %}
+      {% if summary.exempted %}<span>{{tr("Exemptions","基线豁免")}} <b>{{summary.exempted}}</b></span>{% endif %}
+    </div>
+  </section>
+  {% if summary.baseline_changes %}
+  <div class="changes">
+    <strong>{{tr("Since baseline","相对基线")}}</strong>
+    {% for change, n in summary.baseline_changes.items() %}<span>{{pill(change)}} <b>{{n}}</b></span>{% endfor %}
   </div>
   {% endif %}
-
-  <div class="note">Raw sample values are never included in reports; text
-  min/max values are fingerprinted. Generated by dq-doctor.</div>
-</div>
+  <form id="filters" hidden role="search">
+    <div class="tabs">
+      <button type="button" data-view="all" aria-pressed="true">{{tr("All checks","全部检查")}}</button>
+      <button type="button" data-view="issues" aria-pressed="false">{{tr("Open issues","未豁免问题")}}</button>
+      {% if summary.baseline_changes %}<button type="button" data-view="changes" aria-pressed="false">{{tr("Baseline","基线对比")}}</button>{% endif %}
+    </div>
+    <input type="search" id="query" aria-label="Filter checks" placeholder="Search tables or rules">
+    <output id="count" aria-live="polite"></output>
+  </form>
+  <p id="empty" hidden>{{tr("No matching checks.","没有符合条件的检查。")}}</p>
+  {% if outcome.fk_issues %}
+  <section class="panel">
+    <h2>{{tr("Referential integrity","参照完整性")}} <small>{{ outcome.fk_issues|length }}</small></h2>
+    <div class="scroll"><table>
+      <thead><tr><th>{{tr("Relationship","关系")}}</th><th>{{tr("Source","来源")}}</th><th>{{tr("Status","状态")}}</th><th>{{tr("Orphan rows","孤儿行")}}</th><th>{{tr("Baseline","基线")}}</th></tr></thead>
+      <tbody>
+      {% for fk in outcome.fk_issues %}
+      <tr data-check data-issue="{{ 1 if fk.error or (fk.orphan_rows and not fk.exempted) else 0 }}" data-change="{{fk.baseline_change or ''}}">
+        <td><code>{{fk.from_table}}.{{fk.from_column}} → {{fk.to_table}}.{{fk.to_column}}</code></td>
+        <td>{{ tr("Declared","声明") if fk.declared else tr("Inferred","推断") }}</td>
+        <td>{{pill('error' if fk.error else 'fail' if fk.orphan_rows else 'pass')}}</td>
+        <td>{% if fk.error %}{{fk.error}}{% else %}{{fk.orphan_rows}} / {{fk.total_rows}} {{tr("orphans","孤儿行")}}{% endif %}</td>
+        <td>{{delta(fk.baseline_change,fk.baseline_orphan_rows,fk.orphan_rows,fk.exempted)}}</td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table></div>
+  </section>
+  {% endif %}
+  {% for table in outcome.tables %}
+  {% set profile = table.profile %}
+  <section class="panel">
+    <h2>{{table.table_name}} <small>{{"{:,}".format(profile.row_count)}} {{tr("rows","行")}}</small>
+      <span class="score">{{tr("Score","评分")}} {{(table.score|string ~ '/100') if table.score is not none else '—'}}</span></h2>
+    {% if profile.sampling.method == 'sample' %}
+    <p class="notice">{{tr("First rows sampled","采样前若干行")}} &nbsp;{{profile.sampling.sample_size}} / {{profile.row_count}}</p>
+    {% endif %}
+    {% if table.rule_results %}
+    <div class="scroll"><table>
+      <thead><tr><th>{{tr("Rule","规则")}}</th><th>{{tr("Status","状态")}}</th><th>{{tr("Severity","级别")}}</th><th>{{tr("Detail","详情")}}</th>
+      {% if summary.baseline_changes %}<th>{{tr("Baseline","基线")}}</th>{% endif %}<th>{{tr("Source","来源")}}</th></tr></thead>
+      <tbody>
+      {% for r in sort_rules(table.rule_results) %}
+      {% set ratio = r.rule_type == "null_rate" %}
+      <tr data-check data-issue="{{ 1 if r.status.value in ('fail','error') and not r.exempted else 0 }}" data-change="{{r.baseline_change or ''}}">
+        <td><code>{{r.rule_id}}</code></td>
+        <td>{{pill(r.status.value)}}</td>
+        <td>{{tr(r.severity,labels[r.severity])}}</td>
+        <td>{{r.message}}</td>
+        {% if summary.baseline_changes %}
+        <td>{% if r.baseline_metric %}
+          {{delta(r.baseline_change,r.baseline_value,r.current_value,r.exempted)}}
+          {% if r.baseline_metric == "old_hours" %}{{tr("age (h)","数据时龄（小时）")}}
+          {% elif r.baseline_metric == "future_hours" %}{{tr("ahead (h)","超前（小时）")}}
+          {% elif r.baseline_metric == "above" %}{{tr("above limit","超出上限")}}
+          {% else %}{{tr("below limit","低于下限")}}{% endif %}
+        {% elif r.rule_type in ("sql","freshness") or (ratio and r.status.value == "pass") %}
+          {{delta(r.baseline_change,none,none,r.exempted)}}
+        {% else %}
+          {{delta(r.baseline_change,r.baseline_failed_count,r.failed_count,r.exempted, r.baseline_total_count if ratio else none, r.total_count if ratio else none)}}
+        {% endif %}</td>
+        {% endif %}
+        <td>{{r.source}}</td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table></div>
+    {% else %}<p class="notice">{{tr("No contract rules for this table.","本表无契约规则。")}}</p>{% endif %}
+    {% if table.pii_findings %}
+    <div class="pii">{{tr("Possible PII","可能含个人信息")}} &nbsp;
+    {% for f in table.pii_findings %}<code>{{f.column}}</code> {{f.pii_type}} ({{"%.0f"|format(100*f.matched_fraction)}}% / {{f.sample_size}} {{tr("samples","个样本")}}) {% endfor %}
+    </div>
+    {% endif %}
+    {% if profile.columns %}
+    <details>
+      <summary>{{tr("Column profile","列画像")}} · {{profile.columns|length}}</summary>
+      <div class="scroll"><table>
+        <thead><tr><th>{{tr("Column","列")}}</th><th>{{tr("Type","类型")}}</th><th>{{tr("Nulls","空值")}}</th><th>{{tr("Distinct","去重计数")}}</th>
+        <th>{{tr("Min","最小值")}}</th><th>{{tr("Max","最大值")}}</th><th>{{tr("Semantic","语义")}}</th><th>PII</th></tr></thead>
+        <tbody>
+        {% for c in profile.columns %}
+        <tr><td><code>{{c.name}}</code></td><td>{{c.declared_type or c.dtype}}</td>
+          <td>{{c.null_count}} ({{"%.2f"|format(c.null_rate*100)}}%)</td><td>{{c.distinct_count}}</td>
+          <td>{{ redact(c,c.min_value) if c.min_value is not none else "—" }}</td>
+          <td>{{ redact(c,c.max_value) if c.max_value is not none else "—" }}</td>
+          <td>{{c.inferred_semantic_type}}</td><td>{{c.pii_type or "—"}}</td></tr>
+        {% endfor %}
+        </tbody>
+      </table></div>
+    </details>
+    {% endif %}
+  </section>
+  {% endfor %}
+  <footer>dq-doctor · {{tr("Scores exclude skipped rules and errors. The gate also checks foreign keys.", "评分不含跳过项和执行错误。门禁另检查外键。")}}
+    {{tr("Text ranges are fingerprinted.", "文本范围显示为指纹。")}}</footer>
+</main>
+<script>{% include "report.js" %}</script>
 </body>
 </html>

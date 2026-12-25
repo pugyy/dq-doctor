@@ -18,6 +18,7 @@ from typing import Any
 
 from dqdoctor.models import ColumnProfile, RuleSpec
 from dqdoctor.redact import llm_safe_profile
+from dqdoctor.rules import validate_spec
 
 
 def _build_prompt(columns: list[ColumnProfile]) -> str:
@@ -28,9 +29,9 @@ def _build_prompt(columns: list[ColumnProfile]) -> str:
         "not_null, unique, accepted_values, range and freshness.\n\n"
         "Columns:\n"
         + json.dumps(described, indent=2)
-        + "\n\nReturn a JSON array. Each element must have: type "
-        "(regex|row_count|cross_field|sql), column, params, severity "
-        "(high|medium|low), reason. Return ONLY the JSON array."
+        + '\n\nReturn one JSON object with a "rules" array. Each rule needs type '
+        "(regex, row_count, cross_field or sql), column, params, severity "
+        "(high, medium or low) and reason. Return an empty array for no suggestions."
     )
 
 
@@ -40,16 +41,15 @@ def _parse_response(text: str) -> list[dict[str, Any]]:
         cleaned = "\n".join(
             line for line in cleaned.splitlines() if not line.startswith("```")
         )
-    for candidate in (cleaned, cleaned[cleaned.find("["): cleaned.rfind("]") + 1]):
-        if not candidate:
-            continue
-        try:
-            parsed = json.loads(candidate)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(parsed, list):
-            return parsed
-    return []
+    try:
+        parsed = json.loads(cleaned)
+    except json.JSONDecodeError:
+        raise ValueError("The model returned invalid JSON.") from None
+    if isinstance(parsed, dict):
+        parsed = parsed.get("rules")
+    if not isinstance(parsed, list) or not all(isinstance(rule, dict) for rule in parsed):
+        raise ValueError("Expected a JSON array of rule suggestions.")
+    return parsed
 
 
 def suggest_rules_llm(
@@ -82,19 +82,16 @@ def suggest_rules_llm(
     specs: list[RuleSpec] = []
     for i, raw in enumerate(_parse_response(content)):
         rule_type = str(raw.get("type") or raw.get("rule_type") or "")
-        column = str(raw.get("column") or "")
-        if not rule_type or not column:
-            continue
-        specs.append(
-            RuleSpec(
-                id=f"llm/{rule_type}:{column}:{i}",
-                type=rule_type,
-                column=column,
-                params=dict(raw.get("params") or {}),
-                severity=str(raw.get("severity") or "medium"),
-                reason=str(raw.get("reason") or "Suggested by LLM."),
-                source="llm",
-                enabled=False,  # a suggestion, never an executed rule
-            )
-        )
+        column = str(raw.get("column") or "*")
+        candidate = {
+            "id": f"llm/{rule_type}:{column}:{i}", "type": rule_type, "column": column,
+            "params": raw.get("params"), "severity": raw.get("severity", "medium"),
+            "reason": str(raw.get("reason") or "Suggested by LLM."), "source": "llm",
+        }
+        try:
+            checked = validate_spec(candidate, i)
+        except (ValueError, ArithmeticError):
+            raise ValueError(f"Invalid model suggestion at index {i}.") from None
+        checked["enabled"] = False
+        specs.append(RuleSpec(**checked))
     return specs

@@ -62,7 +62,7 @@ def validate_identifier(name: str, what: str = "identifier") -> str:
     """
     if not name or not name.strip():
         raise IdentifierError(f"Empty {what}.")
-    if not _IDENT_ANY_RE.match(name):
+    if not _IDENT_ANY_RE.fullmatch(name):
         raise IdentifierError(
             f"Invalid {what} {name!r}: control characters and double quotes "
             "are not allowed."
@@ -72,7 +72,7 @@ def validate_identifier(name: str, what: str = "identifier") -> str:
 
 def is_simple_identifier(name: str) -> bool:
     """True when the name needs no quoting on any supported backend."""
-    return bool(_IDENT_RE.match(name))
+    return bool(_IDENT_RE.fullmatch(name))
 
 
 # ---------------------------------------------------------------------------
@@ -82,9 +82,9 @@ def is_simple_identifier(name: str) -> bool:
 @dataclass
 class ConnectionSpec:
     kind: str  # duckdb | files | postgresql | mysql
-    original: str  # what the user passed
+    original: str = field(repr=False)
     display: str  # redacted for logs/reports
-    url: str | None = None  # sqlalchemy URL (sql backends)
+    url: str | None = field(default=None, repr=False)
     path: Path | None = None  # duckdb file
     files: list[Path] | None = None  # csv/parquet/json files
     schema: str | None = None  # non-default schema/database for sql backends
@@ -147,28 +147,34 @@ def _sql_url(spec: str) -> tuple[str, str, str | None]:
     if scheme in ("postgres", "postgresql", "postgres+psycopg",
                   "postgresql+psycopg", "postgresql+psycopg2"):
         kind = "postgresql"
-        url = spec.replace(f"{parts.scheme}://", "postgresql+psycopg://", 1)
+        driver = "postgresql+psycopg"
     elif scheme in ("mysql", "mysql+pymysql"):
         kind = "mysql"
-        url = spec.replace(f"{scheme}://", "mysql+pymysql://", 1)
+        driver = "mysql+pymysql"
     else:
         raise DatasourceError(
             f"Unsupported database scheme {scheme!r} in {redact_url(spec)}. "
             "Supported: postgresql://, postgresql+psycopg://, mysql://, "
             "DuckDB file path, CSV/Parquet/JSON file or directory."
         )
-    schema = None
-    query = parts.query
-    match = re.search(r"(?:^|&)schema=([^&]+)", query) if query else None
-    if match:
-        schema = match.group(1)
-        cleaned = re.sub(r"(?:^|&)schema=[^&]*", "", query).strip("&")
-        base = url.rsplit("?", 1)[0]
-        if kind == "mysql":  # schema == database on MySQL: replace it
-            head = base.rsplit("/", 1)[0] if "/" in base.rsplit("://", 1)[-1] else base
-            base = head.rstrip("/") + "/" + schema
+    pairs = parse_qsl(parts.query, keep_blank_values=True)
+    schemas = [v for k, v in pairs if k == "schema"]
+    if len(schemas) > 1 or (schemas and not schemas[0].strip()):
+        raise DatasourceError("Specify one non-empty schema.")
+    timeouts = [v for k, v in pairs if k == "connect_timeout"]
+    if len(timeouts) > 1 or (timeouts and not timeouts[0].strip()):
+        raise DatasourceError("Specify one positive connect_timeout.")
+    schema = schemas[0] if schemas else None
+    path = parts.path
+    if schema is not None:
+        validate_identifier(schema, "schema")
+        if kind == "mysql":
+            if any(c in schema for c in "/?#"):
+                raise DatasourceError("Invalid MySQL database name.")
+            path = "/" + schema
             schema = None
-        url = f"{base}?{cleaned}" if cleaned else base
+    query = urlencode([(k, v) for k, v in pairs if k != "schema"])
+    url = urlunsplit((driver, parts.netloc, path, query, ""))
     return kind, url, schema
 
 
@@ -178,6 +184,8 @@ def parse_spec(spec: str, base_dir: Path | None = None) -> ConnectionSpec:
     if not spec:
         raise DatasourceError("Empty datasource spec.")
     if "://" in spec:
+        if "***" in spec:
+            raise DatasourceError("Cannot connect to a redacted datasource. Use an alias or --db.")
         try:
             kind, url, schema = _sql_url(spec)
         except ValueError as exc:
@@ -190,17 +198,21 @@ def parse_spec(spec: str, base_dir: Path | None = None) -> ConnectionSpec:
     if not path.is_absolute() and base_dir is not None:
         path = base_dir / path
     suffix = path.suffix.lower()
-    if suffix in (".duckdb", ".db", ".ddb"):
+    if not path.is_dir() and suffix in (".duckdb", ".db", ".ddb"):
         return ConnectionSpec(kind="duckdb", original=spec, display=str(path), path=path)
-    if suffix in FILE_EXTENSIONS:
+    if not path.is_dir() and suffix in FILE_EXTENSIONS:
         if not path.is_file():
             raise DatasourceError(f"File not found: {path}")
         return ConnectionSpec(kind="files", original=spec, display=str(path), files=[path])
     if path.is_dir():
-        files = sorted(p for p in path.iterdir() if p.suffix.lower() in FILE_EXTENSIONS)
+        files = sorted(
+            p for p in path.iterdir() if p.is_file() and p.suffix.lower() in FILE_EXTENSIONS
+        )
         if not files:
             raise DatasourceError(f"No CSV/Parquet/JSON files found in {path}.")
-        return ConnectionSpec(kind="files", original=spec, display=str(path), files=files)
+        return ConnectionSpec(
+            kind="files", original=spec, display=str(path), path=path, files=files,
+        )
     implied = path.with_suffix(".duckdb")
     if implied.exists():
         return ConnectionSpec(
@@ -223,27 +235,46 @@ class Registry:
 
 
 def load_registry(path: Path, *, required: bool = False) -> Registry:
-    import yaml
+    from dqdoctor.storage import read_document
 
     if not path.exists():
         if required:
             raise DatasourceError(f"Config file not found: {path}")
         return Registry()
     try:
-        data = yaml.safe_load(path.read_text(encoding="utf-8-sig"))
-    except (OSError, UnicodeError, yaml.YAMLError) as exc:
+        data = read_document(path)
+    except (OSError, ValueError) as exc:
         raise DatasourceError(f"Could not read config file: {path} ({type(exc).__name__})") from exc
     if data is None:
         return Registry()
     if not isinstance(data, dict):
         raise DatasourceError(f"Config file must contain a mapping: {path}")
-    datasources = data.get("datasources") or {}
+    datasources = data.get("datasources", {})
     if not isinstance(datasources, dict):
         raise DatasourceError("'datasources' in config must be a name -> spec mapping.")
-    return Registry(
-        datasources={str(k): str(v) for k, v in datasources.items()},
-        default=data.get("default"),
-    )
+    for alias, spec in datasources.items():
+        if not (isinstance(alias, str) and alias.strip() and isinstance(spec, str)
+                and spec.strip()):
+            raise DatasourceError("Datasource names and specs must be non-empty strings.")
+    default = data.get("default")
+    if default is not None and (not isinstance(default, str) or default not in datasources):
+        raise DatasourceError("Config default must name a registered datasource.")
+    return Registry(datasources=datasources, default=default)
+
+
+def alias_spec(spec: str) -> str:
+    """An explicit env:NAME reference injects a whole DSN, never shell text."""
+    if not spec.startswith("env:"):
+        return spec
+    name = spec[4:]
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+        raise DatasourceError("Invalid env:NAME datasource reference.")
+    value = os.environ.get(name)
+    if not value or not value.strip():
+        raise DatasourceError(f"Datasource environment variable {name} is not set.")
+    if "://" not in value:
+        raise DatasourceError(f"{name} must contain a SQL datasource URL.")
+    return value
 
 
 # ---------------------------------------------------------------------------
@@ -314,12 +345,12 @@ class Connection:
         self.query_count += 1
         if self.backend == "postgresql":
             self._raw.exec_driver_sql(
-                "SELECT set_config('statement_timeout', %s, false)",
-                (str(int(seconds * 1000)),),
+                "SELECT set_config('statement_timeout', %s, true)",
+                (str(max(1, int(seconds * 1000))),),
             )
         elif self.backend == "mysql":
             self._raw.exec_driver_sql(
-                "SET SESSION max_execution_time = %s", (int(seconds * 1000),)
+                "SET SESSION max_execution_time = %s", (max(1, int(seconds * 1000)),)
             )
         # duckdb: the SQL-rule executor interrupts via a watchdog thread.
 
@@ -351,6 +382,8 @@ class DataSource:
 
     def __init__(self, spec: ConnectionSpec):
         self.spec = spec
+        self.alias: str | None = None
+        self.file_table: str | None = None
         if spec.kind in ("postgresql", "mysql"):
             try:
                 import sqlalchemy  # noqa: F401
@@ -366,6 +399,26 @@ class DataSource:
     def kind(self) -> str:
         return self.spec.kind
 
+    def as_table(self, name: str) -> DataSource:
+        """Bind a new single-file batch to its logical table in an existing contract."""
+        if self.kind != "files" or self.spec.path or len(self.spec.files or []) != 1:
+            raise DatasourceError("--as-table requires a single CSV, TSV, Parquet or JSON file.")
+        ds = DataSource(self.spec)
+        ds.alias = self.alias
+        ds.file_table = validate_identifier(name, "logical table")
+        return ds
+
+    def file_state(self) -> dict:
+        """Cheap guard against files being replaced while a check is in progress."""
+        state = {}
+        for path in self.spec.files or ():
+            try:
+                stat = path.stat()
+            except OSError as exc:
+                raise DatasourceError(f"File became unavailable during the check: {path}") from exc
+            state[path] = (stat.st_ino, stat.st_size, stat.st_mtime_ns)
+        return state
+
     def describe(self) -> str:
         """Redacted form, for display only (never persisted, never reconnected)."""
         return self.spec.display
@@ -379,6 +432,8 @@ class DataSource:
         stored absolute: a contract that lives in another directory (or is
         moved) must still find its database.
         """
+        if self.alias:
+            return self.alias
         if self.spec.kind in ("postgresql", "mysql"):
             return redact_url(self.spec.original)
         if self.spec.path is not None:
@@ -425,11 +480,16 @@ class DataSource:
             # every table is inside it. Blocking file/network access here means
             # operator SQL cannot escape via query_table/glob/replacement
             # scans even if the shape policy is bypassed.
-            raw = duckdb.connect(
-                str(path),
-                read_only=read_only,
-                config={"enable_external_access": "false"},
-            )
+            try:
+                raw = duckdb.connect(
+                    str(path),
+                    read_only=read_only,
+                    config={"enable_external_access": "false"},
+                )
+            except duckdb.Error as exc:
+                raise DatasourceError(
+                    f"Cannot open DuckDB file {path} ({type(exc).__name__})."
+                ) from exc
             return Connection(raw, "duckdb")
 
         if self.spec.kind == "files":
@@ -437,12 +497,18 @@ class DataSource:
 
             raw = duckdb.connect(":memory:")
             con = Connection(raw, "duckdb", source_kind="files")
-            names = register_file_views(raw, self.spec.files or [])
+            try:
+                names = register_file_views(raw, self.spec.files or [], self.file_table)
+            except Exception as exc:
+                raw.close()
+                raise DatasourceError(
+                    f"Cannot read file datasource {self.describe()} ({type(exc).__name__})."
+                ) from exc
             con.query_count = len(names)
             # NOTE: external access must stay enabled here. DuckDB views over
             # CSV/Parquet re-read the file on every query, so disabling it
             # would block the datasource's own tables. SQL rules on file
-            # sources rely on the shape policy instead; this is documented in
+            # sources are refused in the engine; see
             # docs/limitations.md.
             return con
 
@@ -480,11 +546,14 @@ class DataSource:
             raise DatasourceError(f"{setting} must be a positive integer in seconds.") from exc
         if url_timeout is None:
             connect_args["connect_timeout"] = seconds
-        engine = create_engine(sql_url, connect_args=connect_args)
+        engine = None
         try:
+            options = {"isolation_level": "REPEATABLE READ"} if read_only else {}
+            engine = create_engine(sql_url, connect_args=connect_args, **options)
             raw = engine.connect()
-        except SQLAlchemyError as exc:
-            engine.dispose()
+        except (SQLAlchemyError, ValueError, TypeError, ImportError, OverflowError, OSError) as exc:
+            if engine is not None:
+                engine.dispose()
             raise DatasourceError(
                 f"Could not connect to {self.describe()} ({type(exc).__name__})."
             ) from exc
@@ -495,7 +564,8 @@ class DataSource:
             if self.spec.kind == "postgresql" and self.spec.schema:
                 con.query_count += 1
                 con._raw.exec_driver_sql(
-                    "SELECT set_config('search_path', %s, false)", (self.spec.schema,)
+                    "SELECT set_config('search_path', quote_ident(%s), false)",
+                    (self.spec.schema,),
                 )
         except SQLAlchemyError as exc:
             con.close()
@@ -507,6 +577,9 @@ class DataSource:
     def tables(self) -> list[str]:
         if self.spec.kind == "files":
             from dqdoctor.fileviews import unique_view_name
+
+            if self.file_table:
+                return [self.file_table]
 
             # Same collision resolution as register_file_views, so listed
             # names match the views that actually exist.
@@ -565,4 +638,9 @@ def resolve(
             "Empty datasource spec: pass --db, or set 'default:' in the config "
             f"(registered aliases: {available})."
         )
+    if spec in registry.datasources:
+        directory = config_path.parent if config_path is not None else Path.cwd()
+        ds = DataSource(parse_spec(alias_spec(resolved), base_dir=directory))
+        ds.alias = spec
+        return ds
     return DataSource(parse_spec(resolved, base_dir=base_dir))

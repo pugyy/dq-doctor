@@ -16,13 +16,16 @@ code keeps reporting the execution error.
 """
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
+from contextlib import nullcontext
 from datetime import UTC, datetime
+from time import monotonic
 
 from dqdoctor import baseline as baseline_mod
 from dqdoctor import fkcheck, queries, rulecheck, scoring
 from dqdoctor.contract import Contract
-from dqdoctor.datasources import DataSource
+from dqdoctor.datasources import DataSource, DatasourceError
 from dqdoctor.models import (
     CheckOutcome,
     FKIssue,
@@ -53,6 +56,8 @@ class CheckEngine:
     ):
         self.datasource = datasource
         self.clock = clock or utc_now
+        if not math.isfinite(sql_timeout) or sql_timeout <= 0:
+            raise ValueError("sql_timeout must be finite and positive.")
         self.sql_timeout = sql_timeout
         self.include_heuristic_fk = include_heuristic_fk
 
@@ -65,26 +70,44 @@ class CheckEngine:
         sample_rows: int | None = None,
         policy: GatePolicy | None = None,
     ) -> CheckOutcome:
+        if sample_rows is not None and sample_rows <= 0:
+            raise ValueError("sample_rows must be positive.")
+        if contract is not None and explore:
+            raise ValueError("Cannot combine a contract with explore mode.")
+        if contract is not None:
+            scope = contract.tables if tables is None else tables
+            if not any(s.enabled for t in scope for s in contract.specs_for(t)):
+                raise DatasourceError("No enabled contract rules for the selected tables.")
         started = datetime.now(UTC)
+        start_time = monotonic()
+        file_state = self.datasource.file_state()
         con = self.datasource.open(read_only=True)
         try:
             if con.backend != "duckdb":
                 con.enforce_read_only()
+            schemas = queries.catalog(con)
             if tables is None:
-                table_list = queries.list_tables(con)
+                table_list = list(schemas)
                 if contract is not None and not explore:
                     table_list.extend(t for t in contract.tables if t not in table_list)
             else:
-                table_list = tables
+                table_list = list(dict.fromkeys(tables))
+            if not table_list:
+                raise DatasourceError("No tables found in the selected datasource.")
             fk_issues: list[FKIssue] = []
             try:
-                fk_plan = fkcheck.build_plan(con, self.include_heuristic_fk)
-                fk_issues = fkcheck.check_all(con, fk_plan)
+                with con._raw.begin_nested() if con.backend == "postgresql" else nullcontext():
+                    fk_plan = fkcheck.build_plan(
+                        con, self.include_heuristic_fk, schemas=schemas, selected=set(table_list),
+                        contract=contract,
+                    )
+                    fk_issues = fkcheck.check_all(con, fk_plan)
             except Exception as exc:  # noqa: BLE001 - surfaced, run continues
                 fk_issues = [
                     FKIssue(
                         from_table="*", from_column="*", to_table="*", to_column="*",
-                        orphan_rows=0, total_rows=0, error=f"FK check failed: {exc}",
+                        orphan_rows=0, total_rows=0,
+                        error=f"FK check failed ({type(exc).__name__})",
                     )
                 ]
 
@@ -92,19 +115,27 @@ class CheckEngine:
             for table in table_list:
                 table_checks.append(
                     self._check_table(con, table, contract, explore, sample_rows,
-                                      fk_issues)
+                                      fk_issues, schemas)
                 )
         finally:
             con.close()
 
+        if self.datasource.file_state() != file_state:
+            raise DatasourceError("Input files changed during the check. Retry on a stable batch.")
         outcome = CheckOutcome(
             dqdoctor_version=_version(),
+            mode="contract" if contract is not None else "explore",
+            contract_fingerprint=contract.fingerprint() if contract else None,
+            duration_ms=round((monotonic() - start_time) * 1000),
             started_at=started.isoformat(),
             finished_at=datetime.now(UTC).isoformat(),
             datasource=self.datasource.describe(),
             tables=table_checks,
             fk_issues=fk_issues,
-            gate_policy=policy,
+            gate_policy=(
+                policy.model_copy(update={"baseline_active": baseline is not None})
+                if policy is not None else None
+            ),
         )
         if baseline is not None:
             baseline_mod.apply_baseline(outcome, baseline)
@@ -120,15 +151,18 @@ class CheckEngine:
         explore: bool,
         sample_rows: int | None,
         fk_issues: list[FKIssue],
+        schemas: dict[str, list[dict]],
     ) -> TableCheck:
         # Sampling is a *profiling* convenience and never gates a batch.
         # Contract mode therefore always profiles the full table; explore
         # mode (where nothing is verified) may sample.
         effective_sample = None if contract is not None else sample_rows
         try:
-            profile = profile_table(
-                con, self.datasource.describe(), table, sample_rows=effective_sample
-            )
+            with con._raw.begin_nested() if con.backend == "postgresql" else nullcontext():
+                profile = profile_table(
+                    con, self.datasource.describe(), table,
+                    sample_rows=effective_sample, columns=schemas.get(table, []),
+                )
         except Exception as exc:  # noqa: BLE001 - partial-failure contract
             return TableCheck(
                 table_name=table,
@@ -140,7 +174,10 @@ class CheckEngine:
                     RuleResult(
                         rule_id="engine:table", rule_type="engine", column="*",
                         status=RuleStatus.ERROR,
-                        message=f"profiling failed: {type(exc).__name__}: {exc}",
+                        message=(
+                            f"profiling failed: {exc}" if isinstance(exc, DatasourceError)
+                            else f"profiling failed ({type(exc).__name__})"
+                        ),
                     )
                 ],
             )
@@ -148,12 +185,12 @@ class CheckEngine:
         if contract is not None and not explore:
             specs = contract.specs_for(table)
             results = rulecheck.execute_rules(
-                con, table, profile, specs, self.clock, self.sql_timeout
+                con, table, profile, specs, self.clock, self.sql_timeout, schemas=schemas
             )
             results.extend(self._sql_rules(con, specs))
             definitions = {spec.id: spec for spec in specs}
             for result in results:
-                if result.status is RuleStatus.FAIL and result.rule_id in definitions:
+                if result.executed and result.rule_id in definitions:
                     result.definition_hash = baseline_mod.definition_hash(
                         definitions[result.rule_id]
                     )
@@ -277,7 +314,7 @@ def decide_exit(
     unexempt_orphans = [
         fk for fk in outcome.fk_issues
         if fk.orphan_rows > 0
-        and not (baseline is not None and baseline_mod.fk_is_exempt(fk, baseline))
+        and not (baseline_mod.fk_is_exempt(fk, baseline) if baseline else fk.exempted)
     ]
     if unexempt_orphans:
         return 1

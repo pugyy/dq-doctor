@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import sys
-import tempfile
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -23,8 +22,8 @@ def fixed_clock() -> datetime:
 
 
 @pytest.fixture()
-def tmp_root():
-    return Path(tempfile.mkdtemp(prefix="dqtest-"))
+def tmp_root(tmp_path):
+    return tmp_path
 
 
 @pytest.fixture()

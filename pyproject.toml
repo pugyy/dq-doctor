@@ -4,14 +4,17 @@ build-backend = "hatchling.build"
 
 [project]
 name = "dq-doctor"
-version = "1.0.9"
-description = "One command to profile tables, fix a data quality contract, and gate new data batches."
+version = "1.1.0"
+description = "Data quality CLI for CI. Generate YAML contracts and block regressions in SQL and file batches."
 readme = "README.md"
 requires-python = ">=3.12"
 license = { text = "MIT" }
 authors = [{ name = "pugyy" }]
 keywords = [
     "data-quality",
+    "data-contracts",
+    "data-validation",
+    "data-engineering",
     "data-profiling",
     "cli",
     "duckdb",
@@ -39,7 +42,7 @@ classifiers = [
     "Typing :: Typed",
 ]
 dependencies = [
-    "typer>=0.12",
+    "typer>=0.16.1",
     "duckdb>=1.1",
     "pydantic>=2.7",
     "jinja2>=3.1",
@@ -82,14 +85,44 @@ mcp = [
 
 [tool.hatch.build.targets.wheel]
 packages = ["dqdoctor"]
+only-packages = true
+exclude = [
+    "**/__pycache__",
+    "**/.env*",
+    "**/*.pyc",
+    "**/*.duckdb*",
+    "**/*.csv",
+    "**/*.parquet",
+    "**/*.json",
+    "**/*.yml",
+    "**/*.yaml",
+]
 artifacts = [
     "dqdoctor/templates/*.html",
+    "dqdoctor/templates/*.css",
+    "dqdoctor/templates/*.js",
     "dqdoctor/data/*.sql",
 ]
 
 [tool.hatch.build.targets.sdist]
+# Keep generated profiles, credentials, caches and local databases out of releases.
+include = [
+    "/dqdoctor/**/*.py",
+    "/dqdoctor/py.typed",
+    "/tests/**/*.py",
+    "/docs/*.md",
+    "/docs/screenshot.png",
+    "/README.md",
+    "/RELEASE_NOTES.md",
+    "/CHANGELOG.md",
+    "/CONTRIBUTING.md",
+    "/LICENSE",
+    "/pyproject.toml",
+]
 artifacts = [
     "dqdoctor/templates/*.html",
+    "dqdoctor/templates/*.css",
+    "dqdoctor/templates/*.js",
     "dqdoctor/data/*.sql",
 ]
 

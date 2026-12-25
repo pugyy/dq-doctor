@@ -68,13 +68,13 @@ def test_sql_rule_non_scalar_is_error(sales_db):
     assert "scalar" in result.message.lower()
 
 
-def test_sql_rule_missing_expect_is_skip(sales_db):
+def test_sql_rule_missing_expect_is_error(sales_db):
     outcome = _run(sales_db, [
         RuleSpec(id="sql:noexpect", type="sql", column="*",
                  params={"query": "SELECT COUNT(*) FROM sales"},
                  severity="high"),
     ])
-    assert outcome.tables[0].rule_results[0].status is RuleStatus.SKIP
+    assert outcome.tables[0].rule_results[0].status is RuleStatus.ERROR
 
 
 def test_regex_rule(sales_db):
@@ -131,7 +131,7 @@ def test_cross_field_rejects_bad_operator(sales_db):
                  params={"left": "qty", "right": "id", "op": "DROP"},
                  severity="medium"),
     ])
-    assert outcome.tables[0].rule_results[0].status is RuleStatus.SKIP
+    assert outcome.tables[0].rule_results[0].status is RuleStatus.ERROR
 
 
 def test_decimal_precision_survives_generation_and_load(tmp_root):

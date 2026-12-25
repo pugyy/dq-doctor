@@ -1,5 +1,27 @@
 # Changelog
 
+## v1.1.0 — 2026-12-25
+
+### Contracts and regression gates
+
+- Add offline `validate`, stable contract fingerprints and `--against` with `--fail-on-change`. Reject ambiguous IDs, duplicate document keys, unsupported settings and invalid enabled rules.
+- Add `null_rate`, `unique_combination`, `foreign_key` and `schema`. Make schema and inferred relationships opt-in at generation time with `--strict-schema` and `--pin-fks`. Check renamed file batches with `--as-table`.
+- Compare known failures using rule definitions, counts, ratios, SQL deviations, freshness delays and schema changes. Retain v2 baseline compatibility and decline exemptions where comparable evidence is missing.
+- Reject empty enforcement scopes, incomplete checks and unsupported enabled rules with exit 2. Report disabled rules as skipped.
+
+### Execution and reporting
+
+- Reuse one catalog per check, bound aggregate query width and batch low-cardinality lists and sample reads. Preserve numeric precision in comparisons and distinguish missing data from duplicate keys.
+- Request consistent SQL snapshots, isolate PostgreSQL statement failures and restore operator query timeouts. Detect MySQL interruptions even when a statement returns a scalar.
+- Add registry `env:NAME` URL references, file-change checks, replace-on-success output, credential redaction and safer migration of legacy overrides.
+- Combine multi-table reports. Add a searchable offline English/Chinese HTML view, a JSON run summary and JUnit coverage of independent relationships. Support `--no-split` and `--no-html`.
+- Extend the MCP tools and scheduler adapter with gate settings. Emit single-column dbt relationship tests and preserve explicit null policy and exact row counts in supporting export targets.
+- Fix the default demo's immediate freshness failures. Keep the dirty demo as a reproducible blocked gate.
+
+### Upgrade
+
+Python 3.12+ and Typer 0.16.1+ are required. Review the [migration notes](docs/migration-1.0.md) before adopting stricter validation in CI.
+
 ## v1.0.9 — 2026-11-18
 
 Documentation-only maintenance release. No runtime behavior changed.

@@ -45,3 +45,18 @@ tests/**/*.json
 contract.yml
 *.contract.yml
 rules.generated.yml
+
+# Local configuration, generated reports and exception records
+.dqdoctor.yml
+.dqdoctor.yaml
+.env.*
+!.env.example
+baseline.json
+accepted.json
+report.json
+report.xml
+report_*.html
+report_*.json
+*.duckdb.wal
+*.ddb
+*.db.wal

@@ -81,11 +81,11 @@ def test_freshness_on_integer_column_does_not_crash(bug_db):
     )
     outcome = _engine(bug_db).run(tables=["t1"], contract=contract)
     res = outcome.tables[0].rule_results[0]
-    assert res.status is RuleStatus.SKIP
+    assert res.status is RuleStatus.ERROR
     assert "TIMESTAMP/DATE" in res.message
 
 
-def test_freshness_on_time_column_skipped(bug_db):
+def test_freshness_on_time_column_is_error(bug_db):
     from dqdoctor.contract import Contract, TableRules
 
     contract = Contract(
@@ -95,7 +95,7 @@ def test_freshness_on_time_column_skipped(bug_db):
         ])}
     )
     outcome = _engine(bug_db).run(tables=["t1"], contract=contract)
-    assert outcome.tables[0].rule_results[0].status is RuleStatus.SKIP
+    assert outcome.tables[0].rule_results[0].status is RuleStatus.ERROR
 
 
 def test_semantics_do_not_learn_freshness_from_names_alone():
@@ -127,12 +127,9 @@ def test_pii_hint_falls_through_to_patterns():
     assert evidence is not None and evidence.pii_type == "phone_cn"
 
 
-def test_empty_table_pass_not_suggestion():
+def test_empty_table_pass_not_suggestion(tmp_path):
     """0.7 reported executed-on-empty rules as SUGGEST (total_count == 0)."""
-    import tempfile
-    from pathlib import Path
-
-    path = Path(tempfile.mkdtemp()) / "empty.duckdb"
+    path = tmp_path / "empty.duckdb"
     con = duckdb.connect(str(path))
     con.execute("CREATE TABLE e (id INTEGER NOT NULL)")
     con.close()

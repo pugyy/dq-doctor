@@ -1,11 +1,13 @@
 """Table profiling: orchestration over the batched aggregate SQL.
 
-The heavy lifting lives in ``dqdoctor.aggregates`` (2-3 queries per table
-regardless of column count). This module maps aggregate results onto the
+The aggregate planner limits query width to bound memory on wide tables.
+This module maps aggregate results onto the
 ``TableProfile`` model, attaches sampling info, semantic guesses and PII
 evidence.
 """
 from __future__ import annotations
+
+from datetime import UTC
 
 from dqdoctor import aggregates, samples
 from dqdoctor.models import ColumnProfile, SamplingInfo, TableProfile
@@ -15,25 +17,27 @@ from dqdoctor.scanref import full_scan, sampled_scan
 
 _NUMERIC_PREFIXES = (
     "int", "bigint", "smallint", "tinyint", "numeric", "decimal",
-    "float", "double", "real", "hugeint", "uint",
+    "float", "double", "real", "hugeint", "uint", "ubigint", "usmallint", "utinyint",
+    "uhugeint", "uinteger", "mediumint",
 )
 _NUMERIC_EXACT = {"money"}
-_TEMPORAL = ("timestamp", "date")
 _TEXTISH = ("varchar", "char", "text", "string", "bpchar", "enum")
 
 
 def is_numeric(dtype: str) -> bool:
     base = dtype.strip().lower().split("(")[0].split(" ")[0]
-    return base in _NUMERIC_EXACT or any(base.startswith(p) for p in _NUMERIC_PREFIXES)
+    return base in _NUMERIC_EXACT or base in _NUMERIC_PREFIXES or base in {
+        "integer", "int2", "int4", "int8", "float4", "float8",
+    }
 
 
 def is_temporal(dtype: str) -> bool:
     d = dtype.strip().lower()
-    return d.startswith("timestamp") or d == "date"
+    return d.startswith("timestamp") or d in ("date", "datetime")
 
 
-def _is_text(dtype: str) -> bool:
-    """Text-ish columns are the only ones that can carry PII evidence."""
+def is_text(dtype: str) -> bool:
+    """Text-like types can also supply low-cardinality value sets."""
     d = dtype.strip().lower()
     return any(d.startswith(p) for p in _TEXTISH)
 
@@ -58,15 +62,20 @@ def infer_semantic_type(column_name: str, dtype: str) -> str:
     (0.7 crash). ``birthdate`` outranks generic time words so birth dates
     never become freshness checks.
     """
-    lower = column_name.lower()
+    import re
+
+    lower = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", column_name).lower()
+    tokens = set(re.split(r"[^a-z0-9]+", lower))
     for sem, patterns in _SEMANTIC_PATTERNS:
         for pattern in patterns:
+            if pattern == "id" and "id" not in tokens:
+                continue
             if pattern not in lower:
                 continue
             if sem == "event_time" and not is_temporal(dtype):
                 continue
             return sem
-    if is_temporal(dtype) and any(w in lower for w in ("time", "date", "at")):
+    if is_temporal(dtype) and tokens.intersection({"time", "date", "at"}):
         return "event_time"
     return "unknown"
 
@@ -76,20 +85,27 @@ def profile_table(
     display: str,
     table: str,
     sample_rows: int | None = None,
+    *,
+    columns: list[dict] | None = None,
 ) -> TableProfile:
-    """Profile one table on an open connection (2-3 queries + low-card extras)."""
-    columns = table_columns(con, table)
+    """Profile one table on an open connection using bounded aggregate batches."""
+    if sample_rows is not None and sample_rows <= 0:
+        raise ValueError("sample_rows must be positive")
+    if columns is None:
+        columns = table_columns(con, table)
+    if not columns:
+        from dqdoctor.datasources import DatasourceError
+
+        raise DatasourceError(f"Table not found or no visible columns: {table}")
     qt = con.table_ref(table)
 
     sampled = sample_rows is not None and sample_rows > 0
     if sampled:
         scan = sampled_scan(con, qt, sample_rows)
         full_rows = aggregates.count_scan(con, full_scan(qt))
-        scan_rows = aggregates.count_scan(con, scan)
     else:
         scan = full_scan(qt)
         full_rows = None
-        scan_rows = None
 
     quoted = []
     for col in columns:
@@ -99,9 +115,21 @@ def profile_table(
             or is_temporal(col["dtype"])
             or col["dtype"].strip().lower().startswith(_TEXTISH)
         )
+        # PostgreSQL JSON has no equality operator for COUNT(DISTINCT ...).
+        # For profiling its stored representation, use the same text semantics as JSON files.
+        if con.backend == "postgresql" and col["dtype"].lower() == "json":
+            qc = f"CAST({qc} AS TEXT)"
         quoted.append((col["name"], qc, want_mm))
 
-    row_count, stats = aggregates.aggregate(con, scan, quoted)
+    utc_columns = {
+        c["name"] for c in columns if con.backend == "duckdb" and
+        c["dtype"].upper() in {"TIMESTAMP WITH TIME ZONE", "TIMESTAMPTZ"}
+    }
+    row_count, stats = aggregates.aggregate(con, scan, quoted, utc_columns=utc_columns)
+    for name in utc_columns:
+        for key in ("min", "max"):
+            if stats[name][key] is not None:
+                stats[name][key] = stats[name][key].replace(tzinfo=UTC)
     # `row_count` is the count over the SAME scan the per-column counters came
     # from (sample when sampling, full otherwise). TableProfile.row_count below
     # may be larger (full-table count) and is only for display/row_count rules;
@@ -109,7 +137,7 @@ def profile_table(
     stats_row_count = row_count
     sampling = SamplingInfo(
         method="sample" if sampled else "full",
-        sample_size=scan_rows if scan_rows is not None else row_count,
+        sample_size=row_count,
         row_count=full_rows if full_rows is not None else row_count,
         random=False,
     )
@@ -117,29 +145,37 @@ def profile_table(
     # Distinct value lists are only fetched where they carry information:
     # categorical columns (enumeration drives accepted_values suggestions)
     # and text columns (PII evidence). Numeric/id columns keep just the
-    # counts from the aggregate, so the query count stays flat with width.
+    # counts from the aggregate unless PII sampling is indicated.
     enum_cols = []
-    for name, qc, _mm in quoted:
-        col_meta = next(c for c in columns if c["name"] == name)
+    for col_meta, (name, qc, _mm) in zip(columns, quoted, strict=True):
         sem = infer_semantic_type(name, col_meta["dtype"])
-        if 0 < stats[name]["distinct"] <= 20 and (sem == "category" or _is_text(col_meta["dtype"])):
+        if (0 < stats[name]["distinct"] <= 20 and name not in utc_columns
+                and (sem == "category" or is_text(col_meta["dtype"]))):
             enum_cols.append((name, qc))
     low_card = {} if sampled else aggregates.low_cardinality_values(con, qt, enum_cols)
 
+    evidence_columns = []
+    for col in columns:
+        name = col["name"]
+        dtype = col["dtype"]
+        if name in low_card or not stats[name]["nonnull"]:
+            continue
+        if is_text(dtype) or (is_numeric(dtype) and _sensitive_number(name, stats[name])):
+            evidence_columns.append((name, con.quote_identifier(name)))
+    evidence_values = samples.sample_columns(con, scan, evidence_columns)
     profiles: list[ColumnProfile] = []
     pii_evidence: dict[str, object] = {}
     for col in columns:
         name = col["name"]
         s = stats[name]
         distinct_values = low_card.get(name, [])
-        sample_vals = distinct_values[:10]
-        if not sample_vals and _is_text(col["dtype"]):
-            sample_vals = samples.sample_values(con, scan, con.quote_identifier(name))
+        sample_vals = distinct_values[:10] or evidence_values.get(name, [])
         evidence = detect_pii(name, sample_vals)
         profiles.append(
             ColumnProfile(
                 name=name,
                 dtype=col["dtype"],
+                declared_type=col.get("declared_type"),
                 null_count=stats_row_count - s["nonnull"],
                 null_rate=round((stats_row_count - s["nonnull"]) / stats_row_count, 4)
                 if stats_row_count
@@ -170,3 +206,14 @@ def profile_table(
     # the engine turns it into PIIFinding rows for reports.
     object.__setattr__(table_profile, "pii_evidence", pii_evidence)
     return table_profile
+
+
+def _sensitive_number(name, stats):
+    """CSV inference often interprets phone and card values as integers."""
+    import re
+
+    return bool(
+        re.search(r"(?:^|_)(phone|mobile|tel|msisdn|card|pan|identity)(?:_|$)", name, re.I)
+        or detect_pii(name, [stats.get("min")])
+        or detect_pii(name, [stats.get("max")])
+    )

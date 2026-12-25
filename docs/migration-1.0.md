@@ -1,196 +1,40 @@
-# Migrating from 0.7 to 1.0
+# Upgrading to dq-doctor 1.1
 
-dq-doctor 1.0 is a breaking release. The `dqdoctor` command, the
-`demo → check → rules-init → check → export` flow, and the zero-config
-experience are preserved; the execution engine, rule contract, result model
-and exit codes changed.
+## From 1.0.x
 
-## TL;DR
+The contract remains `version: 1`, baseline files remain version 2, and the JSON report and score versions remain `"1.0"`. Reports now include a run summary, elapsed time, enabled contract fingerprint, policy when applicable, and baseline changes. Readers should tolerate additive fields.
+
+1. Run `dqdoctor validate --rules contract.yml`. Duplicate keys, unknown settings, ambiguous rule IDs and invalid enabled checks now fail early. Keep unfinished checks in the contract with `enabled: false`.
+2. Run `dqdoctor check --rules contract.yml --ci --no-split --json current.json` against a reviewed batch. A missing column, an unsupported freshness type, or an enabled custom SQL rule against a file source is an error. A scope with no enabled rules is an error.
+3. Review the combined report. The requested HTML and JSON paths now exist for multi-table runs. Per-table companions are still written unless `--no-split` is used. JUnit includes independent FK checks and marks exempt or tolerated failures as skipped.
+4. Reassess accepted failures. Old v2 baselines still load. Where a previous SQL, freshness or schema entry lacks sufficient comparison evidence, it cannot exempt a failure. Re-capture only after review. Version 1 baselines must be replaced.
+5. Generate a candidate contract separately if desired. Compare it with the approved one before changing any job.
 
 ```bash
-pip install --upgrade "dq-doctor>=1.0"
-
-# convert any 0.7 file once
-dqdoctor migrate --in rules.yml --out contract.yml
-# or, from a .dqdoctor.yml
-dqdoctor migrate --in .dqdoctor.yml --out contract.yml
-
-dqdoctor check --db data.duckdb --all-tables --rules contract.yml --ci
+dqdoctor rules-init --db reference.duckdb --all-tables --strict-schema --pin-fks --out proposed.yml
+dqdoctor validate --rules proposed.yml --against contract.yml
 ```
 
-## What changed
+Existing contracts do not gain new checks automatically. New contracts from nonempty references include a minimum row count. Identifier ranges are no longer inferred from a reference batch. `--strict-schema` and `--pin-fks` are opt-in. A pinned relationship has a rule ID and follows severity policy. Review any independent FK exemptions before moving that relationship into the contract.
 
-### 1. Rules are a pinned contract, not learned per run
+## From 0.7
 
-0.7 generated rules from the batch under test, then validated those same
-rules against that same data. A `range` rule built from observed min/max
-always passed; a dirty value became "accepted".
+Use the migration command once per file. Give each conversion its own output path.
 
-1.0 splits the two modes:
-
-| Command | Mode | What you get |
-|---|---|---|
-| `dqdoctor check` (no `--rules`) | explore | every induced bound is a **SUGGESTION**, nothing counts as verified, score is `n/a` |
-| `dqdoctor rules-init` | generate | an editable `contract.yml` from a reference batch |
-| `dqdoctor check --rules c.yml` | contract | the pinned rules executed as written; nothing is re-learned |
-
-A contract freezes enums, ranges and severities. Checking a new batch
-cannot silently widen its own accepted set.
-
-### 2. Rule ids are stable and table-scoped
-
-| 0.7 | 1.0 |
-|---|---|
-| `not_null.user_id.3` (global counter, changes every run) | `orders/not_null:user_id` |
-| one rule per `(type, column)`; a second was silently dropped | multiple rules per column, distinguished by id |
-
-The migration strips the old counter suffix and prefixes the table name.
-
-### 3. Statuses are explicit
-
-| Status | Meaning |
-|---|---|
-| `pass` | the rule executed and the data satisfied it |
-| `fail` | the rule executed and the data violated it |
-| `skip` | the rule could not run (missing params, wrong dtype, disabled) |
-| `suggestion` | a bound learned from this batch (explore mode only) |
-| `error` | execution/config failure (affects the exit code, never scored) |
-
-Consequences vs 0.7:
-
-- an empty table with an executed `not_null` is a **PASS**, not "no data";
-- a custom SQL rule returning `0` is a **PASS** (0.7 treated `0` rows as
-  "suggestion" because it inferred status from counters);
-- `unique` only compares **non-null** values - NULL-ness is `not_null`'s job
-  (0.7 counted NULLs as duplicates and failed nullable unique columns);
-- `freshness` only runs on real TIMESTAMP/DATE columns. A `*_time*` INTEGER
-  or VARCHAR column used to crash the whole check (0.7 raised
-  `TypeError: datetime - int`); it is now a SKIP.
-
-### 4. Quality score
-
-| 0.7 | 1.0 |
-|---|---|
-| `100` when nothing ran | `n/a` (null) when nothing executed |
-| flat pass rate | severity-weighted: high 1.0, medium 0.5, low 0.25 |
-| PII and FK knock the score down | PII is an independent finding; FK affects the gate, not the score |
-
-`score_version: "1.0"` is written next to every score so historical reports
-stay interpretable.
-
-### 5. CLI flags
-
-| 0.7 | 1.0 |
-|---|---|
-| `--db` only | `--db` accepts a path, a URL, or a `datasources:` alias |
-| `--ci` + `--max-failures` | plus `--fail-on high|medium|low` |
-| exit 0/1 | `0` ok/within policy, `1` gate tripped, `2` input/config/exec error |
-| `--llm-key` on `check` | LLM suggestions are not part of the 1.0 check path (see limitations) |
-| `--out report.html` only | `--out` (HTML) + `--json` + `--junit` |
-| `--rules` = 0.7 rules file | `--rules` = 1.0 contract; 0.7 files get a migration hint |
-| `--save-profile` | removed; run `profile --out` then `drift --old --new` |
-| `serve --db` | `serve --report report.json` (reads an existing JSON report) |
-
-### 6. Configuration
-
-`.dqdoctor.yml` is now a datasource registry:
-
-```yaml
-datasources:
-  prod: postgresql://user:pass@host:5432/db?schema=analytics
-  local: demo.duckdb
-  files: exports/2026-11/
-default: local
+```bash
+dqdoctor migrate --in rules.yml --out converted.yml
+dqdoctor migrate --in legacy-config.yml --out settings.yml
+dqdoctor validate --rules converted.yml
+dqdoctor check --db reference.duckdb --rules converted.yml --ci
 ```
 
-`tables:` / `disable_rules:` / `severity:` / `sql_rules:` are **gone** from
-the config. Those concepts live in the contract file, where they are
-explicit, versioned and exportable. `dqdoctor migrate` converts them.
-
-### 7. Datasources
-
-New in 1.0:
-
-- CSV / TSV / Parquet / JSON / JSONL files (or a directory of them) are
-  registered as DuckDB views and go through the same rules and reports;
-- `?schema=` selects a non-default PostgreSQL schema;
-- `mysql://` is normalized to `mysql+pymysql://` (the old docs told you to
-  use `mysql://`, which SQLAlchemy could not resolve);
-- credential-bearing URLs are redacted in every report, log and error.
-
-### 8. Safety
-
-| 0.7 behaviour | 1.0 |
-|---|---|
-| `demo --output existing.duckdb` **deleted** the file | refuses without `--force`; writes a temp file and atomically replaces |
-| `init` overwrote `.dqdoctor.yml` | refuses without `--force` |
-| raw sample values in reports | text min/max fingerprinted, samples never serialized |
-| `--verbose-rules` read the rules file 3 times | removed (the contract is the single source) |
-| table names interpolated into dashboard HTML | autoescaped |
-
-## Step-by-step
-
-1. **Upgrade**
-   ```bash
-   pip install --upgrade "dq-doctor>=1.0"
-   dqdoctor --version   # 1.0.x
-   dqdoctor doctor      # optional extras report
-   ```
-2. **Migrate your rules**
-   ```bash
-   dqdoctor migrate --in rules.yml --out contract.yml
-   dqdoctor migrate --in .dqdoctor.yml --out contract.yml
-   ```
-   Review the output: ids are now `table/type:column`, params keep numeric
-   precision as strings, `sql_rules` become `type: sql` entries with an
-   explicit `expect` block.
-3. **Rebuild your config**
-   ```bash
-   dqdoctor init --force
-   ```
-   Add your datasources under `datasources:`. Credentials in a URL are
-   redacted before being stored, so a contract never carries a password -
-   pass the URL with `--db` or reference an alias.
-4. **Pin against a known-good batch**
-   ```bash
-   dqdoctor rules-init --db prod_alias --all-tables --out contract.yml
-   ```
-   Edit severities and bounds; disable rules with `enabled: false`.
-5. **Gate your pipeline**
-   ```bash
-   dqdoctor check --db prod_alias --all-tables --rules contract.yml \
-     --out report.html --json report.json --junit junit.xml \
-     --ci --max-failures 0 --fail-on high
-   ```
-6. **Onboard legacy failures**
-   ```bash
-   dqdoctor baseline capture --db prod_alias --rules contract.yml --out baseline.json
-   dqdoctor check --db prod_alias --all-tables --rules contract.yml \
-     --baseline baseline.json --ci
-   ```
-   Baseline v2 matches the rule definition and compares failure or orphan
-   counts. Re-capture a v1 baseline from a reviewed batch before reusing it.
+- A single-table rules file without a table name receives `TABLE_NAME`. Replace it with the real name. Counter suffixes are removed when doing so keeps distinct IDs. IDs become table scoped on load.
+- SQL and freshness overrides from a legacy config are converted to explicit rules. Matching severity and disabled switches apply to the converted entries. A bare disabled type affects matching rules. Legacy settings alone cannot reconstruct every rule learned from data. Merge your reviewed overrides into a newly generated reference contract.
+- Check the migrated datasource. Use an alias if it contained credentials. Move relative paths with their contract or update them explicitly.
+- `.dqdoctor.yml` is now a registry. See [configuration](config.md). Generate a reference with `rules-init` and run checks with `--rules`. Exploration suggestions never count as passes.
+- `unique` evaluates non-null values. Add `not_null` for required IDs. An empty table may satisfy column rules, so add `row_count` when data must exist.
+- Use `profile --out` for a single profile, `drift --old --new` to compare two saved profiles and `serve --report` to read an existing JSON check report. The LLM helper is optional and separate from checks.
 
 ## Exit codes
 
-| Code | Meaning |
-|---|---|
-| `0` | all checks passed, or failures stayed within policy |
-| `1` | quality gate tripped (failures above `--fail-on`, or count > `--max-failures`) |
-| `2` | input/config/execution error (missing contract, bad datasource, SQL rule error) |
-
-Execution errors are never exempted by a baseline.
-
-## Export changes
-
-| Format | 0.7 | 1.0 |
-|---|---|---|
-| dbt | `tests:` key (deprecated in dbt 1.8+) | `data_tests:`; ranges as `dbt_utils.expression_is_true` with numeric literals |
-| GX | 0.x suite shape | GX 1.x `ExpectationSuite` (`type`/`kwargs`) |
-| Soda | `invalid_count(x) = 0: { values: [...] }` | `invalid_count(x) = 0:` + `valid values:` |
-| Deequ | bespoke JSON | pydeequ constraint mapping, consumer stated |
-| markdown | data dictionary | full contract table, includes disabled rules |
-
-Rule types with no equivalent in a target are listed explicitly in the
-export (dbt comments, GX `meta.unmapped_rule_ids`, Soda comments, Deequ
-`unmapped_rule_ids`) instead of disappearing.
+`0` indicates completion within policy or an inactive quality gate. `1` means a quality gate or explicit contract-diff policy failed. `2` means the input or execution was incomplete, with or without `--ci`. Never treat `2` as an accepted data exception.

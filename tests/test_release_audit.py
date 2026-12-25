@@ -137,6 +137,15 @@ def test_mcp_stdio_honors_aliases_and_table_selection(audited_db, tmp_path):
         con.execute("CREATE TABLE other (id INTEGER)")
     config = tmp_path / "config.yml"
     config.write_text("datasources:\n  audit: audit.duckdb\n", encoding="utf-8")
+    contract = Contract(tables={"items": TableRules(rules=[
+        RuleSpec(id="volume", type="row_count", params={"min": 3}),
+    ])})
+    contract_file = save_contract(contract, tmp_path / "checks.yml")
+    capture = CliRunner().invoke(app, [
+        "baseline", "capture", "--db", str(audited_db), "--rules", str(contract_file),
+        "--out", str(tmp_path / "accepted.json"),
+    ])
+    assert capture.exit_code == 0, capture.output
     server = StdioServerParameters(
         command=sys.executable,
         args=["-m", "dqdoctor.cli", "mcp", "--config", str(config)],
@@ -157,6 +166,25 @@ def test_mcp_stdio_honors_aliases_and_table_selection(audited_db, tmp_path):
                 })
                 assert not result.isError
                 assert [t["table_name"] for t in result.structuredContent["tables"]] == ["items"]
+                params = {"datasource": "audit", "table": "items", "rules_path": "checks.yml"}
+                summary = await session.call_tool("get_summary", params)
+                assert not summary.isError
+                data = summary.structuredContent
+                assert data["summary"]["exit_code"] == 1
+                assert data["open_rules"] == ["items/volume"]
+                passed = await session.call_tool("run_check", {
+                    **params, "baseline_path": "accepted.json",
+                })
+                assert not passed.isError
+                assert passed.structuredContent["summary"]["exempted"] == 1
+                assert passed.structuredContent["summary"]["exit_code"] == 0
+                assert data["contract_fingerprint"] == passed.structuredContent[
+                    "contract_fingerprint"
+                ]
+                denied = await session.call_tool("get_summary", {
+                    **params, "baseline_path": "../elsewhere.json",
+                })
+                assert denied.isError
                 denied = await session.call_tool("profile_table", {
                     "datasource": str(audited_db), "table": "items",
                 })

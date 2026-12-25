@@ -1,10 +1,4 @@
-"""SodaCL export (contract -> checks YAML).
-
-Uses the documented SodaCL parameter block: ``invalid_count(col) = 0``
-with a nested ``valid values: [...]`` list (the 0.7 exporter emitted an
-inline ``{ values: ... }`` map SodaCL does not recognize). SQL rules
-export as ``custom sql`` checks; unmappable types land in comments.
-"""
+"""SodaCL check lists with explicit comments for unmapped rules."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -12,60 +6,58 @@ from pathlib import Path
 import yaml
 
 from dqdoctor.contract import Contract
+from dqdoctor.models import RuleSpec
+from dqdoctor.storage import atomic_write
 
 
-def _quote(value) -> str:
-    return "[" + ", ".join(
-        "'" + str(v).replace("'", "''") + "'" for v in value
-    ) + "]"
+def _checks(rule: RuleSpec) -> list:
+    column = rule.column
+    params = rule.params
+    if rule.type == "not_null":
+        return [f"missing_count({column}) = 0"]
+    if rule.type == "unique":
+        return [f"duplicate_count({column}) = 0"]
+    if rule.type == "accepted_values":
+        values = [v for v in params["values"] if v is not None]
+        result = [{f"invalid_count({column}) = 0": {"valid values": values}}]
+        if params.get("null_policy") == "fail":
+            result.append(f"missing_count({column}) = 0")
+        return result
+    if rule.type == "range":
+        return [
+            f"{key}({column}) {op} {params[key]}" for key, op in (("min", ">="), ("max", "<="))
+            if params.get(key) is not None
+        ]
+    if rule.type == "freshness":
+        return [f"freshness({column}) <= {params.get('max_age_hours', 24)}h"]
+    if rule.type == "row_count":
+        return [
+            f"row_count {op} {params[key]}"
+            for key, op in (("exact", "="), ("min", ">="), ("max", "<="))
+            if params.get(key) is not None
+        ]
+    return []
 
 
 def export_soda(contract: Contract) -> str:
-    lines: list[str] = []
+    checks = {}
+    notes = []
     for table, tr in sorted(contract.tables.items()):
-        lines.append(f"checks for {table}:")
-        unmapped: list[str] = []
+        entries = []
         for rule in tr.rules:
             if not rule.enabled:
                 continue
-            if rule.type == "not_null":
-                lines.append(f"  - missing_count({rule.column}) = 0")
-            elif rule.type == "unique":
-                lines.append(f"  - duplicate_count({rule.column}) = 0")
-            elif rule.type == "accepted_values":
-                lines.append(f"  - invalid_count({rule.column}) = 0:")
-                lines.append(
-                    "      valid values: "
-                    + _quote(rule.params.get("values", []))
-                )
-            elif rule.type == "range":
-                if rule.params.get("min") is not None:
-                    lines.append(f"  - min({rule.column}) >= {rule.params['min']}")
-                if rule.params.get("max") is not None:
-                    lines.append(f"  - max({rule.column}) <= {rule.params['max']}")
-            elif rule.type == "freshness":
-                hours = rule.params.get("max_age_hours", 24)
-                lines.append(f"  - freshness({rule.column}) < {hours}h")
-            elif rule.type == "row_count":
-                parts = []
-                if rule.params.get("min") is not None:
-                    parts.append(f"row_count >= {rule.params['min']}")
-                if rule.params.get("max") is not None:
-                    parts.append(f"row_count <= {rule.params['max']}")
-                for p in parts:
-                    lines.append(f"  - {p}")
-            else:
-                unmapped.append(f"{table}: rule {rule.id} ({rule.type}) not exportable")
-        lines.append("")
-    text = "\n".join(lines)
-    if unmapped:
-        text += "# unmapped rules (no SodaCL equivalent):\n" + \
-            "\n".join("# " + u for u in unmapped) + "\n"
-    return text
+            mapped = _checks(rule)
+            if not mapped:
+                notes.append(f"# Unmapped: {rule.id!r} ({rule.type})\n")
+            for check in mapped:
+                if check not in entries:
+                    entries.append(check)
+        if entries:
+            checks[f"checks for {table}"] = entries
+    text = yaml.safe_dump(checks, sort_keys=False, allow_unicode=True)
+    return "".join(notes) + text
 
 
 def save(contract: Contract, out: Path) -> Path:
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(export_soda(contract), encoding="utf-8")
-    _ = yaml  # (yaml kept available for future structured SodaCL config export)
-    return out
+    return atomic_write(out, export_soda(contract))

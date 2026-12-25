@@ -1,115 +1,29 @@
-# Export formats (1.0)
+# Exporting reviewed rules
 
-Every exporter reads the **contract** (not a live profile), so what you
-export is exactly what you gate on: overrides, disabled rules and effective
-parameters included.
+Exports start from a versioned contract and never connect to a database. Runnable formats use enabled rules. The Markdown dictionary also lists disabled rules. Each target has its own semantics and coverage, so keep the original contract as the source of truth for the native gate.
 
 ```bash
-dqdoctor export --rules contract.yml --format dbt      --out schema.yml
-dqdoctor export --rules contract.yml --format gx       --out suite.json
-dqdoctor export --rules contract.yml --format soda     --out checks.yml
-dqdoctor export --rules contract.yml --format deequ    --out deequ.json
-dqdoctor export --rules contract.yml --format markdown --out dict.md
+dqdoctor export --rules contract.yml --format dbt --out schema.yml
+dqdoctor export --rules contract.yml --format gx --out suite.json
+dqdoctor export --rules contract.yml --format soda --out checks.yml
+dqdoctor export --rules contract.yml --format deequ --out deequ.json
+dqdoctor export --rules contract.yml --format markdown --out dictionary.md
 ```
 
-| Exporter | Target | Version |
-|---|---|---|
-| `dbt` | dbt schema YAML | dbt >= 1.10.5 (`data_tests` + nested `arguments`) |
-| `gx` | Great Expectations suite JSON | GX 1.x suite shape |
-| `soda` | SodaCL checks | SodaCL `valid values` syntax |
-| `deequ` | pydeequ constraint mapping | consumer: pydeequ scripts |
-| `markdown` | contract table | - |
+| Rule | dbt | GX | SodaCL | Deequ mapping |
+|---|---|---|---|---|
+| `not_null`, `unique`, `accepted_values` | Yes | Yes | Yes | Yes |
+| `range` | dbt-utils | Yes | Yes | Yes |
+| `row_count` | — | Yes | Yes | Yes |
+| `regex` | — | Yes | — | Yes |
+| `freshness` | — | — | Yes | — |
+| `foreign_key` | Single-column links with simple identifiers | — | — | — |
+| `null_rate`, `unique_combination`, `schema`, `cross_field`, `sql` | — | — | — | — |
 
-## dbt
+- **dbt** targets 1.10.5+ using `data_tests` with nested `arguments`. Place the file under a model path and make sure model and table names match. For a pinned single-column relationship the target must resolve through `ref()`. Install `dbt-utils` for `expression_is_true` range tests. Run `dbt parse` and `dbt test` in your own project.
+- **Great Expectations** emits a JSON object with one entry per table in `suites`. Pass an entry to `gx.ExpectationSuite(**entry)` in GX 1.x, then validate against the corresponding batch.
+- **SodaCL** emits check lists for each table with at least one mapped check. Configure the Soda datasource independently. A Soda freshness check can have different timezone and future-date behavior.
+- **Deequ** is a mapping for a pydeequ integration script. It carries dataset names, selected constraint names, keyword arguments and rule IDs. A Spark runner is required to interpret the mapping.
+- **Markdown** includes the contract parameters, including any business constants and custom SQL. Review the file before sharing it outside your team.
 
-```yaml
-version: 2
-models:
-- name: orders
-  columns:
-  - name: order_id
-    data_tests:
-    - not_null
-    - unique
-  - name: total_amount
-    data_tests:
-    - dbt_utils.expression_is_true:
-        arguments:
-          expression: ">= 0.00"
-    - dbt_utils.expression_is_true:
-        arguments:
-          expression: "<= 500.00"
-```
-
-- dbt 1.10.5 or later is required for nested test `arguments`;
-- numeric bounds are emitted **unquoted** even when the contract stores
-  them as strings for precision;
-- `range` requires the `dbt_utils` package;
-- rule types without a dbt equivalent (e.g. `freshness`) are listed in the
-  file header as comments - they do not disappear silently.
-
-## Great Expectations
-
-```json
-{
-  "suites": [
-    {
-      "name": "orders.suite",
-      "expectations": [
-        {"type": "expect_column_values_to_not_be_null",
-         "kwargs": {"column": "order_id"},
-         "meta": {"severity": "high", "source": "dq-doctor"}}
-      ],
-      "meta": {"unmapped_rule_ids": []}
-    }
-  ]
-}
-```
-
-Load each entry with `gx.ExpectationSuite(**entry)`, then register the suite
-with `context.suites.add(suite)`.
-
-## SodaCL
-
-```yaml
-checks for orders:
-  - missing_count(order_id) = 0
-  - duplicate_count(order_id) = 0
-  - invalid_count(status) = 0:
-      valid values: ['paid', 'refunded']
-  - min(total_amount) >= 0.00
-  - max(total_amount) <= 500.00
-  - freshness(created_at) < 24h
-```
-
-0.7 emitted an inline `{ values: [...] }` map that SodaCL does not
-recognize.
-
-## Deequ
-
-Deequ has no official JSON interchange format. This export is a
-**pydeequ constraint plan**:
-
-```json
-{"version": "1.0", "datasets": [{"dataset": "orders", "engine": "pydeequ",
-  "checks": [{"constraint": "HasCompleteness",
-              "kwargs": {"column": "order_id"},
-              "rule_id": "orders/not_null:order_id"}]}]}
-```
-
-## Markdown
-
-A table per model listing rule id, type, column, severity, params and
-enabled flag (disabled rules stay visible).
-
-## Unmapped rules
-
-Rule types without an equivalent in the target never vanish:
-
-| Exporter | Where unmapped rules appear |
-|---|---|
-| dbt | `#` comment block at the top of the file |
-| GX | `meta.unmapped_rule_ids` |
-| Soda | `# unmapped rules` comment block |
-| Deequ | `unmapped_rule_ids` per dataset |
-| markdown | full table (nothing is dropped) |
+The exporters add a separate non-null condition for `accepted_values` with `null_policy: fail`. Unmapped rules appear in YAML comments or `unmapped_rule_ids` metadata. Review these before switching a job to a downstream runner. Gate policies, baseline exemptions, inferred relationships, scoring and permissions remain outside the exported checks.

@@ -1,879 +1,296 @@
-<p align="center">
-  <a href="#english"><b>English</b></a> &nbsp;·&nbsp; <a href="#简体中文"><b>简体中文</b></a>
-</p>
-
 <h1 align="center">dq-doctor</h1>
 
 <p align="center">
-  <b>Pin one data quality contract. Gate every new batch against it.</b><br>
-  <sub>DuckDB · PostgreSQL · MySQL · CSV / Parquet / JSON · CLI · CI · Airflow · MCP</sub>
+  <strong>Data quality gates for SQL and file pipelines.</strong><br>
+  从参考数据生成契约，在 CI 中拦截新增和恶化的问题。
 </p>
 
 <p align="center">
-  <a href="https://pypi.org/project/dq-doctor/"><img alt="PyPI" src="https://img.shields.io/pypi/v/dq-doctor"></a>
-  <a href="https://pypi.org/project/dq-doctor/"><img alt="Python 3.12+" src="https://img.shields.io/badge/python-3.12%2B-blue"></a>
-  <a href="https://github.com/pugyy/dq-doctor/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/pugyy/dq-doctor/actions/workflows/ci.yml/badge.svg"></a>
-  <a href="https://github.com/pugyy/dq-doctor/blob/main/LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-yellow"></a>
-  <a href="https://github.com/pugyy/dq-doctor"><img alt="Tests" src="https://img.shields.io/badge/tests-216%20passed%2C%2011%20skipped-brightgreen"></a>
+  <a href="https://github.com/pugyy/dq-doctor/releases/latest"><img alt="GitHub release" src="https://img.shields.io/github/v/release/pugyy/dq-doctor?color=087569"></a>
+  <a href="https://github.com/pugyy/dq-doctor/actions/workflows/ci.yml"><img alt="CI on main" src="https://github.com/pugyy/dq-doctor/actions/workflows/ci.yml/badge.svg?branch=main"></a>
+  <a href="pyproject.toml"><img alt="Python 3.12+" src="https://img.shields.io/badge/python-3.12%2B-3776ab"></a>
+  <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-59616a"></a>
 </p>
 
-```bash
-pip install dq-doctor
+<p align="center">
+  <a href="#english"><strong>English</strong></a> &nbsp;·&nbsp;
+  <a href="#简体中文"><strong>简体中文</strong></a> &nbsp;·&nbsp;
+  <a href="#quickstart">Quickstart</a> &nbsp;·&nbsp;
+  <a href="RELEASE_NOTES.md">What's new</a> &nbsp;·&nbsp;
+  <a href="docs/limitations.md">Limits</a> &nbsp;·&nbsp;
+  <a href="CONTRIBUTING.md">Contributing</a>
+</p>
 
-dqdoctor demo --dirty
-dqdoctor rules-init --db dirty.duckdb --all-tables --out contract.yml
-dqdoctor check --db dirty.duckdb --all-tables --rules contract.yml --ci
-```
+Generate a contract from **DuckDB, PostgreSQL, MySQL, CSV, Parquet or JSON**. Review it once. Check each batch against the same rules and see exactly what changed.
 
-```
-dirty_orders  score 88/100  pass 12  fail 1
-  FAIL dirty_orders/not_null:user_id: Found 3/20 nulls in 'user_id'.
-  PII  email: email (8 samples)
-  ORPHAN dirty_orders.user_id -> dirty_users.user_id: 2/17 (heuristic)
-```
+![Offline report showing null user IDs and missing references in a batch of orders](docs/screenshot.png)
 
-Exit `0` when clean or within policy, `1` when the quality gate trips, `2` on
-input, configuration, connection or execution errors. Errors exit `2` whether
-or not `--ci` is set.
-
----
-
-<a id="english"></a>
 ## English
 
-### Why dq-doctor
+Three orders have no user ID. Two more point to users that do not exist. If yesterday's exception covered three missing IDs, should today's batch ship?
 
-Most data quality tools ask you to write rules before you know what the data
-looks like. dq-doctor works the other way around:
+dq-doctor checks new batches against an editable YAML or JSON contract. You can accept a specific existing failure, block new or worsening issues, and see which rule made the decision. File checks run in-process with DuckDB. SQL checks run where the data lives. The core workflow needs no service or model API.
 
-1. **Profile** a table and learn its shape (types, nulls, cardinality, ranges,
-   enums, timestamp freshness, PII signals).
-2. **Pin** those expectations into an editable, versioned contract.
-3. **Gate** every new batch against the pinned contract. New data is never
-   allowed to silently redefine what "good" means.
+| When this happens | What the gate can tell you |
+|---|---|
+| Three known null IDs become four | The same rule got worse. Block the batch |
+| The parent table is empty | A pinned relationship still counts missing references |
+| Someone weakens a threshold | An offline contract diff shows the changed rule ID |
+| A query times out | Execution failed. Return 2 so the job can retry or alert |
 
-That separation is the whole product. A rule learned from the same batch it
-checks is not a test; it is a mirror.
+### Quickstart
 
-| Mode | Command | What you get |
-|---|---|---|
-| Explore | `dqdoctor check` without `--rules` | profile + **suggestions**; score is `n/a` |
-| Pin | `dqdoctor rules-init` | a YAML/JSON contract you can review and commit |
-| Gate | `dqdoctor check --rules` | pinned rules executed; nothing re-learned |
-| Onboard | `dqdoctor baseline capture` | known failures exempted, without hiding new ones |
-
-### Highlights
-
-- **One command, full checkup** — profile, suggest, validate, score and render
-  HTML in a single pass.
-- **Trustworthy gate** — contract mode ignores `--sample-rows`, so a sampled
-  count can never gate a batch.
-- **Explicit statuses** — `pass`, `fail`, `skip`, `suggestion`, `error`; no
-  inference from counters or empty tables.
-- **Severity-weighted score** — `high=1.0`, `medium=0.5`, `low=0.25`; skipped,
-  suggested and errored rules stay out of the denominator.
-- **Real referential integrity** — DB-declared foreign keys (including
-  composite and cross-schema keys) plus conservative name-based candidates.
-- **PII triage** — emails, phone numbers, ID cards, bank cards, IPs and MACs;
-  evidence-backed, with raw samples never written to reports.
-- **Five export formats** — dbt `data_tests`, Great Expectations 1.x, SodaCL,
-  Deequ, Markdown.
-- **Schedulers and agents** — Airflow operator, shared `run_gate()`, and a
-  stdio **MCP** server.
-- **Three backends first-class** — DuckDB, PostgreSQL, MySQL; CSV, Parquet,
-  JSON/JSONL and directories via DuckDB.
-- **CI-native** — HTML / JSON / JUnit, deterministic exit codes, baseline
-  exemptions, GitHub Actions workflow.
-
-### Install
+Install the [v1.1.0 GitHub release](https://github.com/pugyy/dq-doctor/releases/tag/v1.1.0) in a Python 3.12+ environment. Run the demo in an empty directory.
 
 ```bash
-# Core (DuckDB + CLI)
-pip install dq-doctor
-
-# PostgreSQL / MySQL
-pip install "dq-doctor[sql]"
-
-# MCP server (Claude Desktop, Cursor, other MCP clients)
-pip install "dq-doctor[mcp]"
-
-# Read-only report server
-pip install "dq-doctor[dashboard]"
-```
-
-Python **3.12+**. The `[sql]` extra installs SQLAlchemy, `psycopg[binary]`
-(psycopg3) and PyMySQL. PostgreSQL URLs are normalized to
-`postgresql+psycopg://`; MySQL URLs to `mysql+pymysql://`.
-
-### 60-second quickstart
-
-```bash
-# 1. A demo database with intentional problems
-dqdoctor demo --dirty --output dq-demo.duckdb
-
-# 2. Profile + suggestions (nothing is verified yet)
-dqdoctor check --db dq-demo.duckdb --all-tables --out explore.html
-
-# 3. Pin a contract from a clean reference batch
-dqdoctor rules-init --db dq-demo.duckdb --all-tables --out contract.yml
-
-# 4. Gate a new batch against the pinned contract
-dqdoctor check \
-  --db dq-demo.duckdb --table dirty_orders \
-  --rules contract.yml \
-  --out report.html --json report.json --junit junit.xml \
-  --ci --max-failures 0 --fail-on high
-```
-
-`rules-init` is meant for a **clean reference batch**. Point it at production
-data only after you have reviewed what it learned.
-
-### Commands
-
-```bash
-dqdoctor --version
+python -m pip install https://github.com/pugyy/dq-doctor/releases/download/v1.1.0/dq_doctor-1.1.0-py3-none-any.whl
 dqdoctor doctor
-dqdoctor init
-dqdoctor demo [--dirty] [--force] [-o FILE]
-dqdoctor tables --db SRC
-dqdoctor profile --db SRC --table T [--sample-rows N] [--out profile.json]
-dqdoctor check --db SRC [--table T | --all-tables] [--rules C]
-dqdoctor rules-init --db SRC [--table T | --all-tables] --out C
-dqdoctor baseline capture --db SRC --rules C --out baseline.json
-dqdoctor migrate --in OLD.yml --out C
-dqdoctor export --rules C --format dbt|gx|soda|deequ|markdown --out FILE
-dqdoctor drift --old a.json --new b.json
-dqdoctor mcp [--config .dqdoctor.yml]
-dqdoctor serve --report report.json [--host 127.0.0.1] [--port 8501]
+dqdoctor demo --dirty
+dqdoctor rules-init --db dirty.duckdb --all-tables --out contract.yml
+dqdoctor validate --rules contract.yml
+dqdoctor check --db dirty.duckdb --rules contract.yml --ci --no-split --out report.html --json report.json --junit report.xml
 ```
 
-### The contract
+**Expected exit 1.** Open `report.html` and choose **Open issues**. The sample has 3 null IDs among 20 orders and 2 orphan references among 17 complete IDs. The HTML file works offline, with English and Chinese labels, search and a baseline filter. The JSON summary and JUnit cases cover the same run.
+
+The demo illustrates how to read failures. For real jobs, learn from a trusted reference, review generated bounds and categories, then keep that contract fixed while the input changes.
+
+### Check tomorrow's file
+
+```bash
+dqdoctor rules-init --db reference/orders.parquet --all-tables --strict-schema --out orders.yml
+dqdoctor check --db incoming/orders_20261225.parquet --as-table orders --rules orders.yml --ci --no-split
+```
+
+`--as-table` maps exactly one file to a logical table. A directory creates separate views for its supported files. Inspect names with `dqdoctor tables --db incoming`. Write reports outside input directories so that JSON outputs do not become input on the next run.
+
+### Review the contract
 
 ```yaml
 version: 1
-datasource: dq-demo.duckdb
-
 tables:
-  dirty_orders:
+  orders:
     rules:
-      - id: dirty_orders/not_null:order_id
-        type: not_null
-        column: order_id
+      - {type: row_count, params: {min: 1}, severity: high}
+      - {type: not_null, column: order_id, severity: high}
+      - {type: null_rate, column: email, params: {max: "0.02"}}
+      - id: order_line
+        type: unique_combination
+        params: {columns: [order_id, line_number]}
         severity: high
-        reason: order id is the business key
-
-      - id: dirty_orders/unique:order_id
-        type: unique
-        column: order_id
+      - id: customer_reference
+        type: foreign_key
+        params: {columns: [user_id], to_table: users, to_columns: [id]}
         severity: high
-
-      - id: dirty_orders/accepted_values:status
-        type: accepted_values
-        column: status
-        params:
-          values: [paid, shipped, refunded]
-          null_policy: ignore
-
-      - id: dirty_orders/range:total_amount
-        type: range
-        column: total_amount
-        params: {min: '0.00', max: '500.00'}   # strings preserve precision
-        severity: low
+      - {type: accepted_values, column: status, params: {values: [open, paid, void], null_policy: fail}}
 ```
 
-Rule ids are scoped to the table (`table/type:column`), so the same column
-name can appear in several tables. Numeric boundaries are stored as strings
-and restored as exact numerics at execution time.
-
-#### Custom SQL rules
-
-```yaml
-- id: dirty_orders/sql:no_negative_amounts
-  type: sql
-  column: '*'
-  severity: high
-  params:
-    query: "SELECT COUNT(*) FROM dirty_orders WHERE total_amount < 0"
-    expect: {mode: eq, value: 0}
-```
-
-`expect` supports `eq`, `lte`, `gte` and `between`. A SQL rule must return
-exactly one row and one column; multiple rows are an **error** (they are never
-silently truncated to the first row). Sessions are read-only, statements are
-single-statement `SELECT`/`WITH`, and a timeout applies.
-
-### Rules
-
-| Type | Applies to | What it verifies |
-|---|---|---|
-| `not_null` | any column | no NULLs |
-| `unique` | any column | uniqueness over **non-NULL** values; NULLs belong to `not_null` |
-| `accepted_values` | enum columns | every non-NULL value is in the set; `null_policy: ignore \| fail`; a NULL entry in `values` never makes an invalid value pass |
-| `range` | numeric | `min` / `max` bounds |
-| `freshness` | `TIMESTAMP` / `DATE` | newest value is within `max_age_hours`; future timestamps fail |
-| `regex` | text | backend-native regex |
-| `row_count` | table | `exact`, `min`, `max` |
-| `cross_field` | two columns | `<`, `<=`, `>`, `>=`, `=`, `!=` |
-| `sql` | operator query | scalar query + `expect` contract |
-
-### Gate semantics
-
-- `--fail-on high|medium|low` selects which failures participate.
-- `--max-failures N` tolerates up to N participating failures.
-- Referential integrity is checked on **every** run; a baseline only exempts
-  specific known relationships, never turns the check off.
-- A missing table named in the contract is an **execution error** with
-  `--all-tables` (exit `2`), not a silent pass.
-- File datasources (CSV/Parquet/JSON) cannot enforce the DuckDB engine-level
-  file restriction, so enabled SQL rules on them are an **execution error**
-  with a remediation message; use `regex`, `row_count`, `cross_field`,
-  `range` or `accepted_values` instead.
-
-### Baselines (v2)
+The example expects `orders` and `users` in the same datasource. Referenced tables need no separate rule block. Give distinct IDs to multiple checks of the same kind on one column. IDs are scoped to their table. `enabled: false` keeps an explicit skipped rule.
 
 ```bash
-# Capture the failures you knowingly accept
-dqdoctor baseline capture --db prod --rules contract.yml --out baseline.json
-
-# Gate new batches: known failures are exempted, new/deteriorating ones are not
-dqdoctor check --db prod --all-tables --rules contract.yml \
-  --baseline baseline.json --ci
+dqdoctor validate --rules proposed.yml --against approved.yml --fail-on-change
 ```
 
-Baseline v2 records the **rule definition hash** and the **orphan count** for
-each known failure. Changing a rule, adding a new failure on the same rule,
-or increasing orphan rows trips the gate again. Baselines created by v1.0.6
-must be re-captured; `check` refuses a v1 baseline with a clear diagnostic.
+Validation runs offline. Changes to enabled rule IDs, types, columns, parameters or severity affect the fingerprint. Comments, source location and rule order do not. The comparison prints IDs without dumping parameters or SQL. With `--fail-on-change`, changed definitions return 1. Invalid input returns 2.
 
-### Data sources
+| Rule | What it checks |
+|---|---|
+| `not_null` · `null_rate` | Required fields or an exact upper bound on the null fraction from 0 to 1 |
+| `unique` · `unique_combination` | Excess copies of non-null keys or complete tuples. Add `not_null` for required parts |
+| `foreign_key` | Complete keys must match the referenced columns in the same order. Supports composite keys |
+| `schema` | Required column names and reported types. `"*"` allows any type. `allow_extra` defaults to true |
+| `accepted_values` · `regex` | Set membership or backend regex matching. NULL is ignored unless `null_policy: fail` is set on the enum |
+| `range` · `row_count` | Inclusive numeric bounds or record count. `row_count` also accepts `exact` |
+| `freshness` | Age of the newest date or timestamp. Missing or future values fail. Naive times use local time |
+| `cross_field` | Compare `left` and `right` using `op`. A NULL comparison fails |
+| `sql` | One numeric result compared with `eq`, `lte`, `gte` or `between`. [SQL guide](docs/custom-sql-rules.md) |
+
+`rules-init --strict-schema` pins names and reported types and rejects extra columns. `--pin-fks` adds inferred links as editable high-severity rules. Review them before adoption. A pinned link survives an empty parent table. A missing parent or missing column produces an execution error. Use `check --no-heuristic-fk` to turn off any remaining guesses. Native database constraints and pinned rules still run.
+
+### Gate a batch in CI
 
 ```bash
-# DuckDB file
-dqdoctor check --db analytics.duckdb --all-tables
-
-# DuckDB-readable files / directory
-dqdoctor check --db exports/orders.parquet --rules contract.yml
-dqdoctor check --db exports/2026-11/ --rules contract.yml
-
-# PostgreSQL
-export DQTEST_PG="postgresql://user:pass@host:5432/db"
-dqdoctor check --db "$DQTEST_PG" --all-tables --rules contract.yml
-
-# PostgreSQL non-default schema (sets search_path + metadata filter)
-dqdoctor check --db "postgresql://user:pass@host/db?schema=analytics" ...
-
-# MySQL (?schema= replaces the database segment)
-dqdoctor check --db "mysql://user:pass@host/db?schema=analytics" ...
+dqdoctor baseline capture --db reviewed.duckdb --rules checks.yml --out accepted.json
+dqdoctor check --db today.duckdb --rules checks.yml --baseline accepted.json --ci --fail-on medium --max-failures 0 --no-split --json report.json --junit report.xml
 ```
 
-Connection timeout defaults to **10 seconds**. An explicit
-`?connect_timeout=5` in the URL wins; `DQ_CONNECT_TIMEOUT=5` overrides the
-default. Connection failures exit `2` with a redacted datasource.
+Capture once after reviewing the failures. A scheduled job should read the accepted baseline. Recreating it on each run would approve the batch being checked. Existing contracts, migrated contracts and baselines require `--force` to replace.
 
-Named aliases live in `.dqdoctor.yml`:
+| Exit | Meaning |
+|---|---|
+| `0` | The run completed within policy, or the gate was off |
+| `1` | With `--ci`, qualifying failures exceeded the allowance or an independent FK check found unexempted orphans |
+| `2` | Bad input, inaccessible data or an incomplete check. Applies even without `--ci` |
+
+- Each failed rule uses one slot regardless of the number of affected rows. Explicit `foreign_key` rules use the rule policy. Independent declared and inferred relationships gate separately. Execution errors are never exempt.
+- A v2 baseline matches the table, rule ID and definition. Counts may improve. A worse null fraction, larger row-count gap or SQL miss, further delay, new schema mismatch or new orphan relationship can block the batch.
+- `report.json` includes `summary.verdict`, `summary.exit_code`, `summary.baseline_changes`, `contract_fingerprint` and per-check results. Store the combined files as CI artifacts even on failure. `--no-split` suppresses additional per-table files. `--no-html` supports machine-only jobs.
+- Without `--rules`, `check --all-tables` explores the data. Suggestions cannot count as tested rules. Independent FK checks still run. `--sample-rows` requests a non-random first-N profile. Contract checks use all rows.
+- Scores use only evaluated rules. High, medium and low receive weights 1, 0.5 and 0.25. Known failures remain visible in the score. A table without evaluated rules has no score.
+
+### Connect and automate
+
+Install just the extras you use from this checkout. Choose `python -m pip install ".[sql]"` for PostgreSQL/MySQL, `".[mcp]"` for MCP or `".[dashboard]"` for the local report viewer. To install a downloaded wheel with SQL support, run `python -m pip install "./dq_doctor-1.1.0-py3-none-any.whl[sql]"`.
 
 ```yaml
+# .dqdoctor.yml
 datasources:
-  demo: dq-demo.duckdb
-  prod: postgresql://user:pass@host:5432/analytics?schema=public
-default: demo
+  staging: ./staging.duckdb
+  warehouse: env:WAREHOUSE_URL
+default: staging
 ```
+
+Use a read-only account. `WAREHOUSE_URL` holds the entire connection URL. The URL's `connect_timeout` takes precedence over `DQ_CONNECT_TIMEOUT`, then the 10-second default. A SQL rule has a separate 30-second default timeout. These limits do not cap the entire scan.
 
 ```bash
-dqdoctor init
-dqdoctor check --db prod --all-tables --rules contract.yml --ci
-```
-
-### Outputs
-
-| Flag | Format | Notes |
-|---|---|---|
-| `--out report.html` | HTML | escaped; no raw samples; numeric/date ranges readable; text min/max fingerprinted |
-| `--json report.json` | JSON | `schema_version`, `dqdoctor_version`, `score_version`; multi-table runs write one file per table |
-| `--junit junit.xml` | JUnit XML | one testsuite per table; skipped/failed/error counts match elements |
-
-The HTML/JSON reports never include raw sample values or connection passwords.
-PII findings carry `matched_fraction` and `sample_size`, not the values.
-
-### CI
-
-```yaml
-- name: Data quality gate
-  run: |
-    pip install "dq-doctor[sql]"
-    dqdoctor check \
-      --db "${{ secrets.DATABASE_URL }}" \
-      --all-tables --rules contract.yml \
-      --out report.html --json report.json --junit junit.xml \
-      --baseline baseline.json --ci --fail-on high
-```
-
-- `0` — clean or within policy
-- `1` — quality gate tripped
-- `2` — input/config/connection/execution error (always, even without `--ci`)
-
-The repository ships a GitHub Actions workflow with a Python 3.12–3.14 matrix,
-SQL backend services, live-backend tests and a wheel build/install smoke test.
-
-### Schedulers, MCP and exports
-
-**Airflow**
-
-```python
-from dqdoctor.gate import DQDoctorOperator
-
-check = DQDoctorOperator(
-    task_id="dq_orders",
-    source="prod",
-    all_tables=True,
-    rules_path="contract.yml",
-    baseline_path="baseline.json",
-    max_failures=0,
-    fail_on="high",
-    out="report.json",
-)
-```
-
-`run_gate()` is the same entry point for cron/Prefect/custom workers:
-`QualityGateError` = gate tripped, `RunnerError` = input/execution error.
-
-**MCP**
-
-```bash
-pip install "dq-doctor[mcp]"
+dqdoctor tables --db warehouse
+dqdoctor profile --db warehouse --table orders --out today.json
+dqdoctor drift --old yesterday.json --new today.json
+dqdoctor export --rules checks.yml --format dbt --out schema.yml
+dqdoctor serve --report report.json
 dqdoctor mcp --config .dqdoctor.yml
 ```
 
-Tools: `list_datasets`, `profile_table`, `run_check`, `get_summary`. Datasource
-names are resolved through the config aliases; callers cannot pass arbitrary
-filesystem paths or URLs. The server is tested with the official MCP client
-over stdio (SDK 1.x; SDK 2.x is not supported yet).
+The last two commands are separate server entry points. MCP exposes `list_datasets`, `profile_table`, `run_check` and `get_summary` for registered aliases. The latter two accept a contract and a baseline inside the configuration directory. For Python jobs, `dqdoctor.gate.run_gate` writes JSON and raises `QualityGateError` or `RunnerError`. Airflow can use `DQDoctorOperator`.
 
-**Exports**
+### Install prompt for an AI coding agent
 
-```bash
-dqdoctor export --rules contract.yml --format dbt      --out schema.yml   # dbt >= 1.10.5
-dqdoctor export --rules contract.yml --format gx       --out suite.json   # GX 1.x
-dqdoctor export --rules contract.yml --format soda     --out checks.yml   # SodaCL
-dqdoctor export --rules contract.yml --format deequ    --out checks.json  # pydeequ
-dqdoctor export --rules contract.yml --format markdown --out dict.md
-```
+> Use Python 3.12 or later in an isolated environment. Install the v1.1.0 wheel linked in the quickstart. Run `dqdoctor doctor` and the dirty demo in an empty working directory. Use `rules-init`, `validate` and `check --ci` with HTML, JSON and JUnit outputs. Verify exit 1 and the two expected issues. Keep existing contracts intact. Ask for a reviewed data source before using production data.
 
-Unmappable rule types are emitted as comments / `meta.unmapped_rule_ids`, never
-silently dropped.
-
-### Security model
-
-1. **Engine layer (authoritative for DuckDB files).** DuckDB datasources open
-   with `enable_external_access=false`. `query_table`, `glob`, replacement
-   scans and `read_*` fail with `PermissionException` even if the SQL policy is
-   bypassed.
-2. **SQL policy (all backends).** Single-statement `SELECT`/`WITH`; write
-   keywords (including data-modifying CTEs) rejected; file/network readers
-   (`read_*`, `parquet_metadata`, `pg_read_file`, `LOAD_FILE`, …) rejected;
-   `FROM`/`JOIN` literal table sources rejected; executable comments and
-   `INTO OUTFILE`/`INTO DUMPFILE` rejected.
-3. **Read-only sessions.** PostgreSQL `default_transaction_read_only`; MySQL
-   `SET SESSION TRANSACTION READ ONLY` (the engine enforces it on the check
-   path); DuckDB files are opened read-only.
-4. **Credentials and samples.** Userinfo passwords and query secrets
-   (`?password=`, `?token=`, …) are masked in reports, logs and persisted
-   contracts. URL contracts store the redacted form; pass the real URL with
-   `--db` or an alias. `.gitignore` covers `contract.yml` and `*.duckdb.bak`.
-5. **Sampling.** `--sample-rows` is an **explore/profile-only** convenience.
-   Contract mode always profiles the full table; a sampled count can never
-   gate a batch.
-
-### Architecture
-
-```
-dqdoctor/
-  cli.py          parameters + rendering; execution lives in the engine
-  engine.py       CheckEngine.run: one connection, FK plan once, per-table
-                  profile -> rules -> score; decide_exit() is the single
-                  exit-code decision point
-  contract.py     versioned contract (v1), migration, table-scoped rule ids
-  profiling.py    batched aggregates (2–3 queries per table, not per column)
-  rulecheck.py    built-in rules; reuses profile aggregates for zero-extra
-                  queries where possible
-  sqlrules.py     guarded operator SQL (sqlpolicy + sqlexec)
-  scoring.py      severity-weighted score; no executed rules -> None
-  baseline.py     v2 known-failure exemptions (definition hash + counts)
-  datasources.py  URL/path/alias resolution, read-only sessions, timeouts
-  fkdeclared.py   DB-declared FKs (composite, cross-schema)
-  fkcheck.py      FK plan + orphan counting (each relationship once)
-  outputs.py      HTML / JSON / JUnit (redacted)
-  gate.py         run_gate + Airflow operator (explicit execute)
-  mcp_server.py   stdio MCP tools, shared engine
-  exporters/      dbt / GX / Soda / Deequ / Markdown
-```
-
-### Performance
-
-Profiling is batched: one aggregate per table plus a small number of extras.
-On the reference benchmark:
-
-- 40 integer columns: **2 queries**
-- 1,000,000 rows × 4 columns: **3 queries**
-- text columns cost one extra `DISTINCT ... LIMIT` each (PII evidence); this is
-  documented and visible, not hidden.
-
-### Compatibility and verification
-
-- Python 3.12, 3.13 and 3.14 in the CI matrix; 3.12 is the primary local version.
-- DuckDB 1.x, PostgreSQL 16.2, MySQL 9.5 tested with real servers.
-- dbt `data_tests` with nested `arguments` (dbt >= 1.10.5), Great Expectations
-  1.x suite shape, SodaCL, Deequ and Markdown exports.
-- `216` tests passed, `11` skipped in the local environment (optional
-  backend/dashboard extras absent); Ruff clean.
-- MCP stdio round-trip tested with the official client (SDK 1.x).
-
-Known limits: heuristic FKs are name-based candidates (declared keys always
-win); `freshness` treats naive timestamps as local wall-clock time; PII
-detection is a triage aid, not a compliance tool; SQL rules are not supported
-on file datasources; CI is the final gate and should be run on your fork.
-
-### AI agent install prompt
-
-Copy this block to an AI coding agent:
-
-```text
-Install and validate dq-doctor in a local sandbox. Do not touch production data.
-
-1. Verify Python >= 3.12. Install: pip install "dq-doctor[sql,mcp]".
-2. Run: dqdoctor --version && dqdoctor doctor. Stop if doctor exits 2.
-3. Smoke test in a temp directory:
-   dqdoctor demo --dirty --output dq-demo.duckdb
-   dqdoctor rules-init --db dq-demo.duckdb --all-tables --out contract.yml
-   dqdoctor check --db dq-demo.duckdb --table dirty_orders \
-     --rules contract.yml --out report.html --json report.json --ci
-   The dirty demo is expected to exit 1. Report the failing rule ids and the
-   report.html / report.json paths.
-4. For a real datasource: use --db or a named alias from .dqdoctor.yml. Never
-   echo credentials. Explore first (check without --rules), then rules-init on
-   a clean reference batch, then check --rules --baseline baseline.json --ci.
-5. If exit code is 2, show the exact diagnostic and stop; do not retry with
-   guessed credentials or file paths.
-6. Final report: version, Python, backend, commands run, exit codes, failed
-   rules, artifacts produced.
-```
-
-### Development
-
-```bash
-git clone https://github.com/pugyy/dq-doctor
-cd dq-doctor
-pip install -e ".[dev,sql,dashboard,mcp]"
-pytest tests/ -q
-ruff check dqdoctor/ tests/
-```
-
-Live backend tests:
-
-```bash
-DQTEST_PG="postgresql://user:pass@host:5432/db" \
-DQTEST_MYSQL="mysql://user:pass@host:3306/db" \
-DQTEST_MYSQL_ADMIN="mysql://root:pass@host:3306/mysql" \
-DQ_LIVE_REQUIRED=1 pytest tests/test_backends.py tests/test_live_backends.py -v
-```
-
-Documentation: [migration 0.7 → 1.0](https://github.com/pugyy/dq-doctor/blob/main/docs/migration-1.0.md) ·
-[configuration](https://github.com/pugyy/dq-doctor/blob/main/docs/config.md) ·
-[custom SQL](https://github.com/pugyy/dq-doctor/blob/main/docs/custom-sql-rules.md) ·
-[exporters](https://github.com/pugyy/dq-doctor/blob/main/docs/exporters.md) ·
-[PostgreSQL/MySQL](https://github.com/pugyy/dq-doctor/blob/main/docs/postgres-mysql.md) ·
-[architecture](https://github.com/pugyy/dq-doctor/blob/main/docs/architecture.md) ·
-[limitations](https://github.com/pugyy/dq-doctor/blob/main/docs/limitations.md) ·
-[changelog](https://github.com/pugyy/dq-doctor/blob/main/CHANGELOG.md).
-
-### License
-
-MIT.
+[Configuration](docs/config.md) · [PostgreSQL and MySQL](docs/postgres-mysql.md) · [Exports](docs/exporters.md) · [Architecture](docs/architecture.md) · [Migration](docs/migration-1.0.md) · [Changelog](CHANGELOG.md)
 
 ---
 
-<a id="简体中文"></a>
 ## 简体中文
 
-### 为什么是 dq-doctor
+20 笔订单里有 3 笔缺少用户 ID，剩余的 17 笔里又有 2 笔找不到对应用户。昨天批准的例外只覆盖了 3 笔缺失 ID，今天的批次还能放行吗？
 
-大多数数据质量工具要求你先写规则，再拿数据去碰。dq-doctor 反过来：
+dq-doctor 用同一份 YAML 或 JSON 契约逐批检查数据。已审核的问题可以进入基线，新增或恶化的问题会按策略拦截。报告能定位具体规则和前后差异。文件由本地 DuckDB 读取，数据库检查尽量在库内完成。核心流程无需部署服务，也无需调用模型。
 
-1. **体检**：先分析表结构和数据形态（类型、空值、基数、范围、枚举、时间新鲜度、PII 线索）。
-2. **定契约**：把这一批数据里学到的期望固定成可编辑、可提交的版本化契约。
-3. **设门禁**：之后每一批新数据都按同一份契约检查，新数据不能悄悄把"合格"的定义改掉。
+| 遇到的情况 | 门禁如何处理 |
+|---|---|
+| 已知的 3 个空 ID 变成了 4 个 | 识别为同一规则恶化，拦截这批数据 |
+| 父表变空了 | 固定的外键关系继续检查，统计无法关联的记录 |
+| 有人放宽了阈值 | 离线比较契约，列出变化的规则 ID |
+| 查询超时 | 以执行错误返回 2，便于调度系统重试或告警 |
 
-这个分离就是产品的全部。用同一批数据学规则、再用同一批数据验证，不叫测试，叫照镜子。
+### 快速上手
 
-| 模式 | 命令 | 你会得到 |
-|---|---|---|
-| 探索 | `dqdoctor check`（不带 `--rules`） | 体检结果 + **建议**；分数为 `n/a` |
-| 固化 | `dqdoctor rules-init` | 可审阅、可提交的 YAML/JSON 契约 |
-| 门禁 | `dqdoctor check --rules` | 执行固定契约，绝不重新学习 |
-| 存量接入 | `dqdoctor baseline capture` | 豁免已知失败，但不放过新增/恶化 |
-
-### 核心特性
-
-- **一行命令完整体检**：分析、建议、校验、评分、HTML 报告一次完成。
-- **可信门禁**：契约模式忽略 `--sample-rows`，采样结果永远不能决定门禁。
-- **显式状态**：`pass` / `fail` / `skip` / `suggestion` / `error`，不靠计数器猜。
-- **按严重级加权评分**：`high=1.0`、`medium=0.5`、`low=0.25`；跳过/建议/错误不计入分母。
-- **真正的参照完整性**：数据库声明外键（含组合键、跨 schema）优先，辅以保守的命名候选。
-- **PII 初筛**：邮箱、手机号、身份证、银行卡、IP、MAC；带证据比例，报告不落原始样本。
-- **五种导出**：dbt `data_tests`、Great Expectations 1.x、SodaCL、Deequ、Markdown。
-- **调度与 Agent**：Airflow Operator、共享 `run_gate()`、stdio **MCP** server。
-- **三种后端一等支持**：DuckDB、PostgreSQL、MySQL；CSV / Parquet / JSON / 目录走 DuckDB。
-- **CI 原生**：HTML / JSON / JUnit、确定退出码、基线豁免、GitHub Actions workflow。
-
-### 安装
+在独立的 Python 3.12+ 环境中安装 [GitHub v1.1.0 发行包](https://github.com/pugyy/dq-doctor/releases/tag/v1.1.0)。在空目录运行下面的命令，生成故意带问题的演示数据。
 
 ```bash
-# 核心（DuckDB + CLI）
-pip install dq-doctor
-
-# PostgreSQL / MySQL
-pip install "dq-doctor[sql]"
-
-# MCP server（Claude Desktop、Cursor 等）
-pip install "dq-doctor[mcp]"
-
-# 只读报告服务
-pip install "dq-doctor[dashboard]"
-```
-
-需要 Python **3.12+**。`[sql]` 会安装 SQLAlchemy、`psycopg[binary]`（psycopg3）和 PyMySQL。PostgreSQL URL 会归一化为 `postgresql+psycopg://`，MySQL URL 归一化为 `mysql+pymysql://`。
-
-### 60 秒上手
-
-```bash
-# 1. 生成带脏数据的演示库
-dqdoctor demo --dirty --output dq-demo.duckdb
-
-# 2. 体检 + 建议（还没有任何规则被验证）
-dqdoctor check --db dq-demo.duckdb --all-tables --out explore.html
-
-# 3. 从干净参考批次固化契约
-dqdoctor rules-init --db dq-demo.duckdb --all-tables --out contract.yml
-
-# 4. 用同一份契约门禁新批次
-dqdoctor check \
-  --db dq-demo.duckdb --table dirty_orders \
-  --rules contract.yml \
-  --out report.html --json report.json --junit junit.xml \
-  --ci --max-failures 0 --fail-on high
-```
-
-`rules-init` 应该指向**干净参考批次**。不要把生产脏数据直接拿来生成契约。
-
-### 命令
-
-```bash
-dqdoctor --version
+python -m pip install https://github.com/pugyy/dq-doctor/releases/download/v1.1.0/dq_doctor-1.1.0-py3-none-any.whl
 dqdoctor doctor
-dqdoctor init
-dqdoctor demo [--dirty] [--force] [-o FILE]
-dqdoctor tables --db SRC
-dqdoctor profile --db SRC --table T [--sample-rows N] [--out profile.json]
-dqdoctor check --db SRC [--table T | --all-tables] [--rules C]
-dqdoctor rules-init --db SRC [--table T | --all-tables] --out C
-dqdoctor baseline capture --db SRC --rules C --out baseline.json
-dqdoctor migrate --in OLD.yml --out C
-dqdoctor export --rules C --format dbt|gx|soda|deequ|markdown --out FILE
-dqdoctor drift --old a.json --new b.json
-dqdoctor mcp [--config .dqdoctor.yml]
-dqdoctor serve --report report.json [--host 127.0.0.1] [--port 8501]
+dqdoctor demo --dirty
+dqdoctor rules-init --db dirty.duckdb --all-tables --out contract.yml
+dqdoctor validate --rules contract.yml
+dqdoctor check --db dirty.duckdb --rules contract.yml --ci --no-split --out report.html --json report.json --junit report.xml
 ```
 
-### 契约
+**预期退出码为 1。** 打开 `report.html`，切换到“未豁免问题”，可以看到 3/20 的用户 ID 为空，2/17 的完整 ID 找不到对应用户。报告支持离线打开、切换中英文、检索规则和筛选基线变化。JSON 摘要和 JUnit 测试用例来自同一次检查。
+
+演示重点是读懂失败原因。生产中请用可信参考批次生成契约，人工确认枚举、范围和外键，再把审核后的契约交给后续任务固定使用。
+
+### 每天文件名都变，契约照常复用
+
+```bash
+dqdoctor rules-init --db reference/orders.parquet --all-tables --strict-schema --out orders.yml
+dqdoctor check --db incoming/orders_20261225.parquet --as-table orders --rules orders.yml --ci --no-split
+```
+
+`--as-table` 把单个新文件映射到契约中的逻辑表名。目录数据源会为每个支持的文件建立独立视图，可用 `dqdoctor tables --db incoming` 查看表名。报告应放在输入目录外，以免下一批把 JSON 报告当成输入数据。
+
+### 契约示例
 
 ```yaml
 version: 1
-datasource: dq-demo.duckdb
-
 tables:
-  dirty_orders:
+  orders:
     rules:
-      - id: dirty_orders/not_null:order_id
-        type: not_null
-        column: order_id
+      - {type: row_count, params: {min: 1}, severity: high}
+      - {type: not_null, column: order_id, severity: high}
+      - {type: null_rate, column: email, params: {max: "0.02"}}
+      - id: order_line
+        type: unique_combination
+        params: {columns: [order_id, line_number]}
         severity: high
-        reason: order id is the business key
-
-      - id: dirty_orders/unique:order_id
-        type: unique
-        column: order_id
+      - id: customer_reference
+        type: foreign_key
+        params: {columns: [user_id], to_table: users, to_columns: [id]}
         severity: high
-
-      - id: dirty_orders/accepted_values:status
-        type: accepted_values
-        column: status
-        params:
-          values: [paid, shipped, refunded]
-          null_policy: ignore
-
-      - id: dirty_orders/range:total_amount
-        type: range
-        column: total_amount
-        params: {min: '0.00', max: '500.00'}   # 字符串保精度
-        severity: low
+      - {type: accepted_values, column: status, params: {values: [open, paid, void], null_policy: fail}}
 ```
 
-规则 id 带表作用域（`表/类型:列`），不同表可以出现同名列。数值边界以字符串保存，执行时还原为精确数值。
-
-#### 自定义 SQL 规则
-
-```yaml
-- id: dirty_orders/sql:no_negative_amounts
-  type: sql
-  column: '*'
-  severity: high
-  params:
-    query: "SELECT COUNT(*) FROM dirty_orders WHERE total_amount < 0"
-    expect: {mode: eq, value: 0}
-```
-
-`expect` 支持 `eq`、`lte`、`gte`、`between`。SQL 规则必须返回**恰好一行一列**；多行会报执行错误，绝不悄悄取第一行。会话只读、单语句 `SELECT`/`WITH`、带超时。
-
-### 规则
-
-| 类型 | 适用 | 校验内容 |
-|---|---|---|
-| `not_null` | 任意列 | 无 NULL |
-| `unique` | 任意列 | 非 NULL 值唯一；NULL 归 `not_null` 管 |
-| `accepted_values` | 枚举列 | 非 NULL 值都在集合内；`null_policy: ignore \| fail`；集合里写 NULL 不会放过非法值 |
-| `range` | 数值列 | `min` / `max` 边界 |
-| `freshness` | `TIMESTAMP` / `DATE` | 最新值在 `max_age_hours` 内；未来时间判失败 |
-| `regex` | 文本列 | 后端原生正则 |
-| `row_count` | 表 | `exact` / `min` / `max` |
-| `cross_field` | 两列 | `<`、`<=`、`>`、`>=`、`=`、`!=` |
-| `sql` | 操作者查询 | 标量查询 + `expect` 契约 |
-
-### 门禁语义
-
-- `--fail-on high|medium|low` 决定哪些失败参与门禁。
-- `--max-failures N` 容忍 N 个参与失败。
-- 参照完整性**每次都检查**；baseline 只豁免具体的已知关系，不会把检查关掉。
-- `--all-tables` 下，契约里点名但数据库里不存在的表是**执行错误**（退出 `2`），不是静默通过。
-- 文件源（CSV/Parquet/JSON）无法使用 DuckDB 引擎级文件限制，因此文件源上已启用的 SQL 规则会报**执行错误**并给出整改提示；请改用 `regex`、`row_count`、`cross_field`、`range` 或 `accepted_values`。
-
-### 基线（v2）
+此例需要同一数据源中存在 `orders` 和 `users`，被引用的父表可以没有自己的规则。规则 ID 自动加表名前缀。同一列上有多条同类规则时，给每条指定不同的 `id`。用 `enabled: false` 显式停用一条规则。
 
 ```bash
-# 记录你明知接受的历史失败
-dqdoctor baseline capture --db prod --rules contract.yml --out baseline.json
-
-# 门禁新批次：已知失败豁免，新增/恶化不豁免
-dqdoctor check --db prod --all-tables --rules contract.yml \
-  --baseline baseline.json --ci
+dqdoctor validate --rules proposed.yml --against approved.yml --fail-on-change
 ```
 
-基线 v2 记录**规则定义哈希**和**孤儿计数**。改规则、同一规则新增失败、孤儿数增加，都会重新触发门禁。v1.0.6 及更早生成的 v1 基线必须重新 capture；`check` 会明确拒绝 v1 基线。
+离线校验无需连接数据源。修改启用规则的 ID、类型、列名、参数或严重级会改变契约指纹。注释、路径和规则排列顺序不影响指纹。比较时只列出变化类型和 ID，避免直接输出参数或 SQL。使用 `--fail-on-change` 后，规则变化返回 1，配置错误返回 2。
 
-### 数据源
+| 规则 | 检查内容 |
+|---|---|
+| `not_null` · `null_rate` | 必填字段或空值率上限。用原始计数比较 0 到 1 之间的阈值 |
+| `unique` · `unique_combination` | 非空单键或完整复合键的多余副本。必填部分需配合 `not_null` |
+| `foreign_key` | 按指定列顺序检查完整键能否在父表找到对应记录，支持复合外键 |
+| `schema` | 列名与类型。`"*"` 允许任意类型，`allow_extra` 默认允许新增列 |
+| `accepted_values` · `regex` | 枚举集合与正则匹配。默认忽略 NULL，枚举可设置 `null_policy: fail` |
+| `range` · `row_count` | 含端点的数值范围或行数，行数也支持 `exact` |
+| `freshness` | 最新日期或时间戳的时龄。全空或未来时间失败，无时区时间按本地时区解释 |
+| `cross_field` | 用 `op` 比较 `left` 和 `right` 两列，NULL 比较计为失败 |
+| `sql` | 返回一个数值，用 `eq`、`lte`、`gte` 或 `between` 判断。[SQL 使用说明](docs/custom-sql-rules.md) |
+
+`rules-init --strict-schema` 固定列名和后端报告的类型，拒绝新增列。`--pin-fks` 把推断出的关系写成可编辑的高严重级规则，使用前请审核。固定关系在父表为空时仍然有效，父表或引用列缺失会产生执行错误。`check --no-heuristic-fk` 可关闭其余猜测，数据库声明的外键和已固定的规则继续执行。
+
+### 在 CI 中只拦截新增或恶化的问题
 
 ```bash
-# DuckDB 文件
-dqdoctor check --db analytics.duckdb --all-tables
-
-# DuckDB 可读文件 / 目录
-dqdoctor check --db exports/orders.parquet --rules contract.yml
-dqdoctor check --db exports/2026-11/ --rules contract.yml
-
-# PostgreSQL
-dqdoctor check --db "postgresql://user:pass@host:5432/db" --all-tables --rules contract.yml
-
-# PostgreSQL 非默认 schema（设置 search_path + 元数据过滤）
-dqdoctor check --db "postgresql://user:pass@host/db?schema=analytics" ...
-
-# MySQL（?schema= 替换 URL 里的数据库段）
-dqdoctor check --db "mysql://user:pass@host/db?schema=analytics" ...
+dqdoctor baseline capture --db reviewed.duckdb --rules checks.yml --out accepted.json
+dqdoctor check --db today.duckdb --rules checks.yml --baseline accepted.json --ci --fail-on medium --max-failures 0 --no-split --json report.json --junit report.xml
 ```
 
-连接超时默认 **10 秒**。URL 显式 `?connect_timeout=5` 优先；`DQ_CONNECT_TIMEOUT=5` 覆盖默认值。连接失败退出 `2`，报告中的连接串已脱敏。
+基线应在审核后单独生成，日常任务只读取它。每次检查前重建基线会把当批故障一起批准。覆盖已有契约、迁移结果或基线需要 `--force`。
 
-命名别名放在 `.dqdoctor.yml`：
+| 退出码 | 含义 |
+|---|---|
+| `0` | 执行完成且符合门禁策略，或未启用门禁 |
+| `1` | 启用 `--ci` 后，参与门禁的失败规则数超出容忍量，或存在未豁免的独立外键异常 |
+| `2` | 配置无效、数据源不可用或执行不完整。未使用 `--ci` 也会返回 2 |
+
+- 每条失败规则占用一个容忍名额，与受影响的行数无关。显式 `foreign_key` 按规则严重级执行。数据库声明和另外推断出的关系独立拦截。执行错误始终无法豁免。
+- v2 基线按表、规则 ID 和定义匹配。空值率升高、行数缺口扩大、SQL 偏差增大、数据继续变旧、结构出现新的差异、孤儿关系新增或恶化，都可能阻止放行。
+- `report.json` 包含 `summary.verdict`、`summary.exit_code`、`summary.baseline_changes`、`contract_fingerprint` 和逐项明细。CI 失败时也应保留报告。`--no-split` 只生成汇总文件，`--no-html` 适合仅需机器读取的作业。
+- 省略 `--rules` 时，`check --all-tables` 进入探索模式。建议不计分，独立外键仍会检查。`--sample-rows` 仅在探索时对前 N 行做非随机画像，契约检查始终使用全量数据。
+- 高、中、低严重级权重依次是 1、0.5、0.25。评分只统计实际执行并得到通过或失败结果的规则。已豁免的失败仍影响分数，未执行规则的表没有分数。
+
+### 接入数据库和调度系统
+
+按需安装扩展。`python -m pip install ".[sql]"` 安装数据库驱动，`".[mcp]"` 用于 MCP，`".[dashboard]"` 用于本地报告查看器。下载发行包后也可以直接运行 `python -m pip install "./dq_doctor-1.1.0-py3-none-any.whl[sql]"` 安装 SQL 扩展。
 
 ```yaml
+# .dqdoctor.yml
 datasources:
-  demo: dq-demo.duckdb
-  prod: postgresql://user:pass@host:5432/analytics?schema=public
-default: demo
+  staging: ./staging.duckdb
+  warehouse: env:WAREHOUSE_URL
+default: staging
 ```
+
+为数据库使用只读账号，`WAREHOUSE_URL` 保存完整连接地址。连接超时按 URL 的 `connect_timeout`、环境变量 `DQ_CONNECT_TIMEOUT`、默认 10 秒依次取值。自定义 SQL 规则另有默认 30 秒的执行时限，两者均不限制整个画像任务的总时长。
 
 ```bash
-dqdoctor init
-dqdoctor check --db prod --all-tables --rules contract.yml --ci
-```
-
-### 输出
-
-| 参数 | 格式 | 说明 |
-|---|---|---|
-| `--out report.html` | HTML | 转义；无原始样本；数值/日期范围可读；文本 min/max 指纹化 |
-| `--json report.json` | JSON | 带 `schema_version`、`dqdoctor_version`、`score_version`；多表时每表一份 |
-| `--junit junit.xml` | JUnit XML | 每表一个 testsuite；skipped/failed/error 计数与元素一致 |
-
-HTML/JSON 不包含原始样本值或连接密码。PII 发现只带 `matched_fraction` 和 `sample_size`，不带原始值。
-
-### CI
-
-```yaml
-- name: Data quality gate
-  run: |
-    pip install "dq-doctor[sql]"
-    dqdoctor check \
-      --db "${{ secrets.DATABASE_URL }}" \
-      --all-tables --rules contract.yml \
-      --out report.html --json report.json --junit junit.xml \
-      --baseline baseline.json --ci --fail-on high
-```
-
-- `0`：干净或在策略内
-- `1`：质量门禁触发
-- `2`：输入/配置/连接/执行错误（无论有没有 `--ci`）
-
-仓库自带 GitHub Actions workflow：Python 3.12–3.14 矩阵、SQL 后端服务、真实后端测试、wheel 构建安装冒烟。
-
-### 调度、MCP 与导出
-
-**Airflow**
-
-```python
-from dqdoctor.gate import DQDoctorOperator
-
-check = DQDoctorOperator(
-    task_id="dq_orders",
-    source="prod",
-    all_tables=True,
-    rules_path="contract.yml",
-    baseline_path="baseline.json",
-    max_failures=0,
-    fail_on="high",
-    out="report.json",
-)
-```
-
-`run_gate()` 是 cron / Prefect / 自研 worker 的同一入口：`QualityGateError` 表示门禁触发，`RunnerError` 表示输入/执行错误。
-
-**MCP**
-
-```bash
-pip install "dq-doctor[mcp]"
+dqdoctor tables --db warehouse
+dqdoctor profile --db warehouse --table orders --out today.json
+dqdoctor drift --old yesterday.json --new today.json
+dqdoctor export --rules checks.yml --format dbt --out schema.yml
+dqdoctor serve --report report.json
 dqdoctor mcp --config .dqdoctor.yml
 ```
 
-工具：`list_datasets`、`profile_table`、`run_check`、`get_summary`。数据源只能通过配置别名解析，调用方不能传任意文件路径或 URL。stdio 往返用官方 MCP 客户端测过（SDK 1.x；暂不支持 2.x）。
+最后两条命令分别启动独立服务。MCP 面向已注册别名，提供 `list_datasets`、`profile_table`、`run_check`、`get_summary`。后两项支持传入配置目录内的契约和基线。Python 作业可调用 `dqdoctor.gate.run_gate`，结果写入 JSON，质量拦截和执行异常分别抛出 `QualityGateError` 与 `RunnerError`。Airflow 可使用 `DQDoctorOperator`。
 
-**导出**
+### AI 编程助手安装提示词
 
-```bash
-dqdoctor export --rules contract.yml --format dbt      --out schema.yml   # dbt >= 1.10.5
-dqdoctor export --rules contract.yml --format gx       --out suite.json   # GX 1.x
-dqdoctor export --rules contract.yml --format soda     --out checks.yml   # SodaCL
-dqdoctor export --rules contract.yml --format deequ    --out checks.json  # pydeequ
-dqdoctor export --rules contract.yml --format markdown --out dict.md
-```
+> 请用 Python 3.12 或更高版本建立独立环境，用上方快速上手中的 v1.1.0 wheel 安装 dq-doctor。在空工作目录运行 `dqdoctor doctor` 和带脏数据的演示，依次执行 `rules-init`、`validate`、`check --ci`，生成 HTML、JSON 和 JUnit 报告。核对退出码 1 和两项预期异常，保留现有契约。接入生产数据前请先确认数据源和规则范围。
 
-无法映射的规则会写成注释 / `meta.unmapped_rule_ids`，不会被静默丢弃。
-
-### 安全模型
-
-1. **引擎层（DuckDB 文件权威）**：DuckDB 数据源以 `enable_external_access=false` 打开；即使策略被绕过，`query_table`、`glob`、replacement scan、`read_*` 也会 `PermissionException`。
-2. **SQL 策略（全后端）**：单语句 `SELECT`/`WITH`；写关键字（含 DML CTE）拒绝；文件/网络读函数（`read_*`、`parquet_metadata`、`pg_read_file`、`LOAD_FILE` 等）拒绝；`FROM`/`JOIN` 字面量表源拒绝；可执行注释、`INTO OUTFILE`/`INTO DUMPFILE` 拒绝。
-3. **只读会话**：PostgreSQL `default_transaction_read_only`；MySQL `SET SESSION TRANSACTION READ ONLY`（check 路径由引擎再次 enforce）；DuckDB 文件只读打开。
-4. **凭据与样本**：userinfo 密码、query 秘密键（`?password=`、`?token=` 等）在报告/日志/持久化契约中全部掩码；URL 契约存脱敏形式，真实 URL 用 `--db` 或别名传入；`.gitignore` 覆盖 `contract.yml` 和 `*.duckdb.bak`。
-5. **采样**：`--sample-rows` 只服务 explore/profile；契约模式恒全表，采样结果不可能决定门禁。
-
-### 架构
-
-```
-dqdoctor/
-  cli.py          参数与渲染；执行下沉引擎
-  engine.py       CheckEngine.run：单连接、FK 计划一次、逐表 profile→规则→评分；
-                  decide_exit() 是唯一退出码判定点
-  contract.py     版本化契约（v1）、迁移、表作用域规则 id
-  profiling.py    批量聚合（每表 2–3 条查询，不随列宽线性增长）
-  rulecheck.py    内置规则；复用 profile 聚合，能零额外查询就零额外查询
-  sqlrules.py     受守卫的操作者 SQL（sqlpolicy + sqlexec）
-  scoring.py      严重级加权评分；无已执行规则 → None
-  baseline.py     v2 已知失败豁免（定义哈希 + 计数）
-  datasources.py  URL/路径/别名解析、只读会话、连接超时
-  fkdeclared.py   数据库声明外键（组合、跨 schema）
-  fkcheck.py      FK 计划 + 孤儿计数（每条关系只算一次）
-  outputs.py      HTML / JSON / JUnit（脱敏）
-  gate.py         run_gate + Airflow operator（显式 execute）
-  mcp_server.py   stdio MCP 工具，复用引擎
-  exporters/      dbt / GX / Soda / Deequ / Markdown
-```
-
-### 性能
-
-体检是批量的：每张表一条聚合，加少量额外查询。参考基准：
-
-- 40 个整数列：**2 条查询**
-- 100 万行 × 4 列：**3 条查询**
-- 文本列每列额外一条 `DISTINCT ... LIMIT`（PII 证据）；这是显式成本，不藏着。
-
-### 兼容性与验证
-
-- CI 矩阵覆盖 Python 3.12、3.13、3.14；本地主版本 3.12。
-- DuckDB 1.x、PostgreSQL 16.2、MySQL 9.5 用真实服务测过。
-- dbt `data_tests` + 嵌套 `arguments`（dbt >= 1.10.5）、Great Expectations 1.x、SodaCL、Deequ、Markdown 导出。
-- 本地 **216** 通过、**11** 跳过（缺可选后端/面板 extras）；Ruff 全绿。
-- MCP stdio 往返用官方客户端测过（SDK 1.x）。
-
-已知边界：启发式 FK 是基于命名的候选（声明外键优先）；`freshness` 把无时区时间当作本地墙上时间；PII 检测是初筛不是合规工具；文件源不支持 SQL 规则；CI 是最终门禁，建议在你的 fork 上跑一次。
-
-### AI Agent 安装提示词
-
-把下面这段直接复制给 AI Agent：
-
-```text
-在本地沙箱安装并验证 dq-doctor，不要触碰生产数据。
-
-1. 确认 Python >= 3.12，安装：pip install "dq-doctor[sql,mcp]"。
-2. 运行：dqdoctor --version && dqdoctor doctor。doctor 退出 2 就停止。
-3. 在临时目录做冒烟：
-   dqdoctor demo --dirty --output dq-demo.duckdb
-   dqdoctor rules-init --db dq-demo.duckdb --all-tables --out contract.yml
-   dqdoctor check --db dq-demo.duckdb --table dirty_orders \
-     --rules contract.yml --out report.html --json report.json --ci
-   脏演示库预期退出 1；报告失败的规则 id 和 report.html / report.json 路径。
-4. 接真实数据源时：用 --db 或 .dqdoctor.yml 里的别名；不要回显凭据。先探索
-   （check 不带 --rules），再在干净参考批次上 rules-init，最后
-   check --rules --baseline baseline.json --ci。
-5. 退出码 2：原样展示诊断并停止；不要用猜的凭据或路径重试。
-6. 最终汇报：版本、Python、后端、执行的命令、退出码、失败规则、产物路径。
-```
-
-### 开发
-
-```bash
-git clone https://github.com/pugyy/dq-doctor
-cd dq-doctor
-pip install -e ".[dev,sql,dashboard,mcp]"
-pytest tests/ -q
-ruff check dqdoctor/ tests/
-```
-
-真实后端测试：
-
-```bash
-DQTEST_PG="postgresql://user:pass@host:5432/db" \
-DQTEST_MYSQL="mysql://user:pass@host:3306/db" \
-DQTEST_MYSQL_ADMIN="mysql://root:pass@host:3306/mysql" \
-DQ_LIVE_REQUIRED=1 pytest tests/test_backends.py tests/test_live_backends.py -v
-```
-
-文档：[0.7 → 1.0 迁移](https://github.com/pugyy/dq-doctor/blob/main/docs/migration-1.0.md) ·
-[配置](https://github.com/pugyy/dq-doctor/blob/main/docs/config.md) ·
-[自定义 SQL](https://github.com/pugyy/dq-doctor/blob/main/docs/custom-sql-rules.md) ·
-[导出](https://github.com/pugyy/dq-doctor/blob/main/docs/exporters.md) ·
-[PostgreSQL/MySQL](https://github.com/pugyy/dq-doctor/blob/main/docs/postgres-mysql.md) ·
-[架构](https://github.com/pugyy/dq-doctor/blob/main/docs/architecture.md) ·
-[限制](https://github.com/pugyy/dq-doctor/blob/main/docs/limitations.md) ·
-[更新记录](https://github.com/pugyy/dq-doctor/blob/main/CHANGELOG.md)。
-
-### 许可证
-
-MIT。
+[配置](docs/config.md) · [PostgreSQL 和 MySQL](docs/postgres-mysql.md) · [导出](docs/exporters.md) · [架构](docs/architecture.md) · [升级与迁移](docs/migration-1.0.md) · [使用边界](docs/limitations.md) · [更新记录](CHANGELOG.md)

@@ -223,3 +223,19 @@ def test_missing_contract_exits_two(demo_db):
         "--rules", "nope.yml",
     ])
     assert result.exit_code == 2
+
+
+def test_clean_demo_passes_an_immediate_strict_gate(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    runner = CliRunner()
+    assert runner.invoke(app, ["demo"]).exit_code == 0
+    assert runner.invoke(app, [
+        "rules-init", "--db", "demo.duckdb", "--all-tables", "--strict-schema", "--pin-fks",
+    ]).exit_code == 0
+    result = runner.invoke(app, [
+        "check", "--rules", "contract.yml", "--ci", "--no-html", "--no-split", "--json", "r.json",
+    ])
+    assert result.exit_code == 0, result.output
+    summary = json.loads((tmp_path / "r.json").read_bytes())["summary"]
+    assert summary["verdict"] == "passed" and summary["tables"] == 3
+    assert summary["executed"] > 0 and summary["rules"]["fail"] == 0

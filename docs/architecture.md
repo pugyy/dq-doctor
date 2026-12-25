@@ -1,79 +1,37 @@
-# Architecture (1.0)
+# How a check runs
 
-## Module map
+The CLI, Python gate runner and MCP tools use `CheckEngine.run`. Each adapter chooses a datasource, contract and scope, then renders the same result model.
 
-| Module | Responsibility |
-|---|---|
-| `datasources.py` | spec parsing (URL/path/alias), connection lifecycle, identifier quoting, schema selection, read-only sessions, timeouts, credential redaction |
-| `queries.py` | metadata lookups (tables, columns) with bound parameters |
-| `fileviews.py` | registers CSV/Parquet/JSON files as DuckDB views (the one place a path becomes SQL text, isolated and escaped) |
-| `profiling.py` | table profiling orchestration (semantics, sampling info, PII evidence) |
-| `aggregates.py` / `scanref.py` / `samples.py` | batched aggregate SQL, scan references, sample fetches |
-| `rules.py` | rule types, parameter validation, numeric precision, freshness clock math |
-| `rulecheck.py` | built-in rule execution (reuses profile aggregates, short-circuits) |
-| `sqlrules.py` / `sqlpolicy.py` / `sqlexec.py` | guarded operator SQL rules: shape policy, scalar contract, execution primitive |
-| `fkdeclared.py` / `fkcheck.py` | declared FK metadata, heuristic candidates, orphan checks |
-| `contract.py` | contract load/save, validation, legacy migration |
-| `suggest.py` | explore-mode suggestions (never executed) |
-| `scoring.py` | severity-weighted score with breakdown |
-| `engine.py` | one run: connection, FK plan, per-table profile+rules+score, baseline, exit decision |
-| `gate.py` | scheduler-facing `run_gate` + Airflow operator |
-| `outputs.py` | JSON / JUnit / HTML writers (redacted) |
-| `redact.py` | value fingerprinting and payload redaction |
-| `pii.py` | PII detection with evidence |
-| `exporters/*` | dbt / GX / Soda / Deequ / markdown |
-| `mcp_server.py` | stdio MCP tools over the engine |
-| `dashboard.py` | read-only web view over a JSON report |
-| `cli.py` | parameter handling and rendering only |
-| `demo.py` | demo database creation (atomic replace) |
-
-## One run
-
-```
-resolve(datasource) ──> open connection (read-only)
-        │
-        ├─ FK plan (declared + heuristic candidates) ──> check each once
-        │
-        └─ for each table:
-             profile_table()            # 1 aggregate + a few extras
-                │
-                ├─ contract mode: execute_rules() + sql rules
-                └─ explore mode:  suggest_for_table() -> SUGGESTIONs
-                │
-                └─ score_table() -> severity-weighted score / None
-
-apply_baseline()  -> exempt known failures (deterioration still gates)
-decide_exit()     -> 0 / 1 / 2    (single decision point)
+```text
+registry / CLI   → DataSource
+YAML / JSON      → Contract    → CheckEngine.run → CheckOutcome
+known failures   → Baseline                         ├─ run_summary / decide_exit
+                                                    ├─ HTML / JSON / JUnit
+                                                    └─ scheduler / MCP
 ```
 
-The CLI, the Airflow operator, exporters and the MCP server all call
-`CheckEngine.run` (or `gate.run_gate`), so a rule means the same thing
-everywhere.
+## Execution
 
-## Rule semantics
+1. `storage` and `contract` reject duplicate keys, malformed rules and unknown settings. `validate` works without a live database. The fingerprint covers enabled table-scoped definitions.
+2. `datasources` resolves the alias and creates one read-only connection. `queries.catalog` obtains scoped column metadata. SQL engines request repeatable reads. For local files, the engine compares file identity, size and modification times before and after a run.
+3. `fkdeclared` and `fkcheck` build a relationship plan for the selected child tables. Declared keys take priority. Columns with an enabled manual `foreign_key` check do not get a second inferred relationship.
+4. `profiling`, `aggregates` and `samples` compute exact counters in groups of up to 32 columns. DuckDB and PostgreSQL batch small enumerations. MySQL fetches individual typed sets. High-cardinality evidence shares a bounded window, with fallback reads for sparse columns.
+5. `suggest` proposes checks during exploration. In contract mode, `rulecheck` reuses full profiles for null counts, single-column uniqueness, row counts, freshness and schema checks. Other rules use bound values, quoted identifiers and backend aggregate queries. `sqlpolicy` and `sqlexec` handle operator-authored SQL separately.
+6. `scoring` calculates weighted scores. `baseline` classifies changes, preserving failed statuses. `decide_exit` applies execution errors first, qualifying rule failures second and independent relationship failures third.
+7. `outputs` builds redacted JSON, self-contained HTML and JUnit XML. Writers replace each file only after a successful write. The combined JSON is the preferred input for downstream jobs.
 
-- The **profile** is computed once per table and reused: `not_null`,
-  `unique`, `freshness`, `row_count` need no extra query; `range` and
-  `accepted_values` short-circuit when the profiled bounds prove the answer.
-- Values never enter SQL text. Statements combine literals,
-  allowlist-quoted identifiers and bound parameters.
-- Sampling affects profiling only; rules always scan the full table.
+## Interpretation
 
-## Status model
-
-| Status | Counted in score | Gates CI |
+| Status | Score | Gate |
 |---|---|---|
-| `pass` | yes | no |
-| `fail` | yes | yes (subject to `--fail-on` / `--max-failures` / baseline) |
-| `skip` | no | no |
-| `suggestion` | no | no |
-| `error` | no | yes (exit `2`) |
+| `pass` | Weighted success | No failure |
+| `fail` | Weighted failure, even when known | Subject to policy and baseline |
+| `skip` | Excluded | Explicitly disabled |
+| `suggestion` | Excluded | Unverified |
+| `error` | Excluded | Always exit 2 |
 
-## Extension points
+A table score summarizes its executed rules. Independently discovered foreign keys and PII findings have separate sections. Use `summary.exit_code` for automation.
 
-- New rule type: add a checker in `rulecheck.py` (register in `_DISPATCH`)
-  and a validator in `rules.py`.
-- New export target: add `exporters/<name>.py` with `save(contract, path)`.
-- New scheduler: call `dqdoctor.gate.run_gate`.
-- New datasource backend: extend `datasources.parse_spec` and `Connection`
-  (placeholder token + backend name).
+## Extending the engine
+
+Add a rule's shape in `rules.py` and its checker in `rulecheck.py`. Exercise it on empty, all-null, duplicate and out-of-contract batches. For a non-count measure, specify what makes one failure worse than another. Verify both the output and the exit code. An exporter without an equivalent must record the unsupported ID. See [export formats](exporters.md).

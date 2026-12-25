@@ -8,12 +8,22 @@ the 1.0 fix for 0.7's self-validating loop (range from observed min/max
 """
 from __future__ import annotations
 
+import math
+
+from dqdoctor import rules
 from dqdoctor.models import ColumnProfile, RuleSpec, TableProfile
+from dqdoctor.pii import detect_pii
 from dqdoctor.profiling import is_numeric, is_temporal
 
 
 def suggest_for_table(profile: TableProfile) -> list[RuleSpec]:
     specs: list[RuleSpec] = []
+    if profile.row_count:
+        specs.append(RuleSpec(
+            id="row_count:*", type="row_count", severity="high",
+            params={"min": 1}, source="suggested",
+            reason="The reference batch was non-empty.",
+        ))
     for col in profile.columns:
         specs.extend(_suggest_column(profile, col))
     return specs
@@ -32,15 +42,15 @@ def table_scoped(rule: RuleSpec, table: str) -> RuleSpec:
 def _suggest_column(profile: TableProfile, col: ColumnProfile) -> list[RuleSpec]:
     out: list[RuleSpec] = []
     name = col.name
-    if col.null_rate == 0 or col.inferred_semantic_type == "identifier":
+    if col.stats_row_count and (col.null_count == 0 or col.inferred_semantic_type == "identifier"):
         out.append(
             RuleSpec(
                 id=f"not_null:{name}", type="not_null", column=name,
                 severity="high" if col.inferred_semantic_type == "identifier"
                 else "medium",
                 reason=(
-                    f"'{name}' has zero nulls across {profile.row_count} rows"
-                    if col.null_rate == 0
+                    f"'{name}' has zero nulls across {col.stats_row_count} rows"
+                    if col.null_count == 0
                     else f"'{name}' looks like an identifier"
                 ),
                 source="suggested",
@@ -48,8 +58,8 @@ def _suggest_column(profile: TableProfile, col: ColumnProfile) -> list[RuleSpec]
         )
     if (
         col.inferred_semantic_type == "identifier"
-        and profile.row_count - col.null_count > 0
-        and col.distinct_rate >= 0.98
+        and col.stats_row_count - col.null_count > 0
+        and col.distinct_count == col.stats_row_count - col.null_count
     ):
         out.append(
             RuleSpec(
@@ -62,19 +72,24 @@ def _suggest_column(profile: TableProfile, col: ColumnProfile) -> list[RuleSpec]
     if (
         col.inferred_semantic_type == "category"
         and 0 < col.distinct_count <= 20
-        and col.distinct_values
+        and not col.pii_type
+        and len(col.distinct_values) == col.distinct_count
+        and all(isinstance(v, str | bool | int | float) for v in col.distinct_values)
+        and not any(detect_pii(name, [v]) for v in col.distinct_values)
+        and all(not isinstance(v, float) or math.isfinite(v) for v in col.distinct_values)
     ):
         out.append(
             RuleSpec(
                 id=f"accepted_values:{name}", type="accepted_values", column=name,
-                params={"values": [str(v) for v in col.distinct_values]},
+                params={"values": col.distinct_values},
                 severity="medium",
                 reason=(f"'{name}' is categorical with {col.distinct_count} "
                         f"distinct values"),
                 source="suggested",
             )
         )
-    if is_numeric(col.dtype) and col.min_value is not None and col.max_value is not None:
+    if (is_numeric(col.dtype) and col.inferred_semantic_type != "identifier"
+            and not col.pii_type and _has_finite_bounds(col)):
         out.append(
             RuleSpec(
                 id=f"range:{name}", type="range", column=name,
@@ -85,7 +100,8 @@ def _suggest_column(profile: TableProfile, col: ColumnProfile) -> list[RuleSpec]
                 source="suggested",
             )
         )
-    if col.inferred_semantic_type == "event_time" and is_temporal(col.dtype):
+    if (col.inferred_semantic_type == "event_time" and is_temporal(col.dtype)
+            and col.max_value is not None):
         out.append(
             RuleSpec(
                 id=f"freshness:{name}", type="freshness", column=name,
@@ -95,3 +111,12 @@ def _suggest_column(profile: TableProfile, col: ColumnProfile) -> list[RuleSpec]
             )
         )
     return out
+
+
+def _has_finite_bounds(col: ColumnProfile) -> bool:
+    try:
+        rules.as_number(col.min_value)
+        rules.as_number(col.max_value)
+    except ValueError:
+        return False
+    return True

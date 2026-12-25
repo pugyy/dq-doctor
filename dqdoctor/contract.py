@@ -27,7 +27,10 @@ under test. Legacy 0.7 files are migrated once via ``migrate_legacy``.
 from __future__ import annotations
 
 import json
-from datetime import datetime
+from collections import Counter
+from datetime import UTC, datetime
+from decimal import Decimal
+from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
@@ -35,8 +38,10 @@ import yaml
 from pydantic import BaseModel, Field
 
 from dqdoctor import rules as R
+from dqdoctor.baseline import definition_hash
 from dqdoctor.datasources import redact_url
 from dqdoctor.models import RuleSpec, TableProfile
+from dqdoctor.storage import atomic_write, read_document
 
 
 class ContractError(Exception):
@@ -57,6 +62,27 @@ class Contract(BaseModel):
         tr = self.tables.get(table)
         return list(tr.rules) if tr else []
 
+    def active_definitions(self) -> dict[tuple[str, str], str]:
+        return {
+            (table, rule.id): definition_hash(rule)
+            for table, spec in self.tables.items() for rule in spec.rules if rule.enabled
+        }
+
+    def fingerprint(self) -> str:
+        """Stable identity of enabled checks, independent of location and comments."""
+        definitions = sorted((t, r, h) for (t, r), h in self.active_definitions().items())
+        return sha256(json.dumps([self.version, definitions]).encode()).hexdigest()
+
+
+def compare_contracts(previous: Contract, proposed: Contract) -> dict[str, list[str]]:
+    """Compare executable definitions without printing params or operator SQL."""
+    old, new = previous.active_definitions(), proposed.active_definitions()
+    return {
+        "added": [key[1] for key in sorted(new.keys() - old.keys())],
+        "removed": [key[1] for key in sorted(old.keys() - new.keys())],
+        "changed": [k[1] for k in sorted(old.keys() & new.keys()) if old[k] != new[k]],
+    }
+
 
 # ---------------------------------------------------------------------------
 # Load / save
@@ -65,12 +91,14 @@ class Contract(BaseModel):
 def load_contract(path: Path) -> Contract:
     if not path.exists():
         raise ContractError(f"Contract file not found: {path}")
-    text_value = path.read_text(encoding="utf-8-sig")
     try:
-        data = yaml.safe_load(text_value) if path.suffix in (".yaml", ".yml") \
-            else json.loads(text_value)
-    except (yaml.YAMLError, json.JSONDecodeError) as exc:
-        raise ContractError(f"Cannot parse contract file {path}: {exc}") from exc
+        data = read_document(path)
+    except (OSError, ValueError) as exc:
+        raise ContractError(str(exc)) from exc
+    return parse_contract(data, path)
+
+
+def parse_contract(data: Any, path: Path) -> Contract:
     if not isinstance(data, dict):
         raise ContractError(f"Contract file {path} must be a mapping")
     if "rules" in data and "tables" not in data:
@@ -80,20 +108,27 @@ def load_contract(path: Path) -> Contract:
             "`dqdoctor migrate` to convert it to the 1.0 contract format."
         )
     version = data.get("version")
-    if version != 1:
+    if type(version) is not int or version != 1:
         raise ContractError(
             f"Unsupported contract version {version!r} in {path} "
             "(expected: 1)"
         )
-    tables_raw = data.get("tables") or {}
-    if not isinstance(tables_raw, dict):
+    extra = data.keys() - {"version", "datasource", "generated_at", "tables"}
+    if extra:
+        raise ContractError(f"Unknown contract field: {next(iter(extra))!r}")
+    tables_raw = data.get("tables")
+    if not isinstance(tables_raw, dict) or not tables_raw:
         raise ContractError("'tables' must be a mapping of table name -> rules")
     tables: dict[str, TableRules] = {}
     seen_ids: set[str] = set()
     for table, tr in tables_raw.items():
+        if not isinstance(table, str) or not table.strip():
+            raise ContractError("Table names must be non-empty strings")
         if not isinstance(tr, dict):
             raise ContractError(f"tables.{table} must be a mapping")
-        raw_rules = tr.get("rules", [])
+        if set(tr) != {"rules"}:
+            raise ContractError(f"tables.{table} must contain only the 'rules' field")
+        raw_rules = tr["rules"]
         if not isinstance(raw_rules, list):
             raise ContractError(f"tables.{table}.rules must be a list")
         specs = []
@@ -102,7 +137,7 @@ def load_contract(path: Path) -> Contract:
                 raise ContractError(f"tables.{table}.rules[{i}] must be a mapping")
             try:
                 validated = R.validate_spec(raw, i, table=str(table))
-            except ValueError as exc:
+            except (ArithmeticError, ValueError) as exc:
                 raise ContractError(f"{path}: tables.{table}: {exc}") from exc
             if validated["id"] in seen_ids:
                 raise ContractError(
@@ -149,15 +184,13 @@ def save_contract(contract: Contract, path: Path) -> Path:
             for table, tr in contract.tables.items()
         },
     }
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if path.suffix == ".json":
-        path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    # Validate the wire representation before replacing a reviewed contract.
+    parse_contract(payload, path)
+    if path.suffix.lower() == ".json":
+        content = json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False)
     else:
-        path.write_text(
-            yaml.safe_dump(payload, sort_keys=False, allow_unicode=True),
-            encoding="utf-8",
-        )
-    return path
+        content = yaml.safe_dump(payload, sort_keys=False, allow_unicode=True)
+    return atomic_write(path, content)
 
 
 def _freeze_params(params: dict) -> dict:
@@ -168,7 +201,9 @@ def _freeze_params(params: dict) -> dict:
     """
     frozen = {}
     for key, value in params.items():
-        if isinstance(value, bool):
+        if isinstance(value, Decimal):
+            frozen[key] = str(value)
+        elif isinstance(value, bool):
             frozen[key] = value
         elif isinstance(value, int):
             frozen[key] = value
@@ -195,7 +230,7 @@ def build_contract(
     return Contract(
         version=1,
         datasource=datasource,
-        generated_at=datetime.now().isoformat(timespec="seconds"),
+        generated_at=datetime.now(UTC).isoformat(timespec="seconds"),
         tables=tables,
     )
 
@@ -208,60 +243,58 @@ def migrate_legacy(path: Path) -> Contract:
     """Convert a 0.7 rules file or .dqdoctor.yml into a 1.0 contract."""
     if not path.exists():
         raise ContractError(f"Legacy file not found: {path}")
-    data = yaml.safe_load(path.read_text(encoding="utf-8-sig")) or {}
+    try:
+        data = read_document(path) or {}
+    except (OSError, ValueError) as exc:
+        raise ContractError(str(exc)) from exc
     if not isinstance(data, dict):
         raise ContractError(f"{path}: expected a mapping")
 
-    if "rules" in data and "tables" not in data:
-        return _migrate_rules_file(data, path)
-    if "tables" in data:
-        return _migrate_config_file(data, path)
+    if "version" in data and "tables" in data:
+        raise ContractError("This is already a versioned contract. Use dqdoctor validate.")
+    try:
+        if "rules" in data and "tables" not in data:
+            return _migrate_rules_file(data, path)
+        if "tables" in data:
+            return _migrate_config_file(data, path)
+    except (ValueError, TypeError, ArithmeticError) as exc:
+        raise ContractError(f"{path}: invalid legacy rule or setting") from exc
     raise ContractError(
         f"{path}: not a recognizable 0.7 file (expected 'rules' or 'tables')"
     )
 
 
 def _migrate_rules_file(data: dict, path: Path) -> Contract:
-    table = str(data.get("table") or "TABLE_NAME")
+    table = data.get("table") or "TABLE_NAME"
+    rules = data.get("rules")
+    if not isinstance(rules, list) or not all(isinstance(r, dict) for r in rules):
+        raise ContractError(f"{path}: rules must be a list of mappings")
     specs: list[RuleSpec] = []
-    for raw in data.get("rules") or []:
-        rule_id = raw.get("rule_id") or raw.get("id")
+    for index, raw in enumerate(rules):
         rule_type = raw.get("rule_type") or raw.get("type")
         column = raw.get("column", "*")
-        if not rule_id:
-            rule_id = R.default_rule_id(str(rule_type), str(column))
-        # 0.7 ids carried a global counter suffix (range:amount.7); strip it
-        # so ids stay stable across regenerations.
-        if isinstance(rule_id, str) and "." in rule_id:
-            rule_id = rule_id.rsplit(".", 1)[0]
-        specs.append(
-            RuleSpec(
-                id=str(rule_id),
-                type=str(rule_type),
-                column=str(column),
-                params=_migrate_params(raw.get("params") or {}),
-                severity=str(raw.get("severity") or "medium"),
-                reason=str(raw.get("reason") or ""),
-                source="contract",
-                enabled=bool(raw.get("enabled", True)),
-            )
-        )
+        rule_id = raw.get("rule_id") or raw.get("id") or R.default_rule_id(rule_type, column)
+        spec = R.validate_spec({
+            "id": rule_id, "type": rule_type, "column": column,
+            "params": raw.get("params"), "severity": raw.get("severity", "medium"),
+            "reason": raw.get("reason", ""), "enabled": raw.get("enabled", True),
+        }, index)
+        specs.append(RuleSpec(**spec))
+    # Remove old global counters only when doing so preserves unique identities.
+    compact = []
+    for spec in specs:
+        prefix, _, suffix = spec.id.rpartition(".")
+        compact.append(prefix if prefix and suffix.isdigit() else spec.id)
+    counts = Counter(compact)
+    for spec, candidate in zip(specs, compact, strict=True):
+        if counts[candidate] == 1:
+            spec.id = candidate
     return Contract(
         version=1,
         datasource=data.get("db"),
-        generated_at=datetime.now().isoformat(timespec="seconds"),
+        generated_at=datetime.now(UTC).isoformat(timespec="seconds"),
         tables={table: TableRules(rules=specs)},
     )
-
-
-def _migrate_params(params: dict) -> dict:
-    migrated = {}
-    for key, value in params.items():
-        if key == "values" and isinstance(value, list):
-            migrated[key] = [str(v) for v in value]
-        else:
-            migrated[key] = value
-    return migrated
 
 
 def _legacy_disabled(
@@ -283,13 +316,25 @@ def _legacy_severity(severity_map: dict, rule_type: str, column: str, default: s
 
 def _migrate_config_file(data: dict, path: Path) -> Contract:
     tables: dict[str, TableRules] = {}
-    for table, tc in (data.get("tables") or {}).items():
+    if not isinstance(data["tables"], dict) or not data["tables"]:
+        raise ContractError(f"{path}: tables must be a non-empty mapping")
+    for table, tc in data["tables"].items():
+        if not isinstance(table, str) or not table.strip() or not isinstance(tc, dict):
+            raise ContractError(f"{path}: expected a table name and a configuration mapping")
         specs: list[RuleSpec] = []
         # 0.7 disable_rules / severity overrides carry over as *disabled*
         # contract entries plus explicit severity values, so nothing the
         # operator configured is silently dropped by the migration.
-        disabled_keys = set(tc.get("disable_rules") or [])
-        severity_map = tc.get("severity") or {}
+        switches = tc.get("disable_rules", [])
+        severity_map = tc.get("severity", {})
+        sql_rules = tc.get("sql_rules", [])
+        freshness = tc.get("freshness", {})
+        if not (isinstance(switches, list) and all(isinstance(k, str) for k in switches)
+                and isinstance(severity_map, dict) and isinstance(freshness, dict)
+                and all(isinstance(v, dict) for v in freshness.values())
+                and isinstance(sql_rules, list) and all(isinstance(r, dict) for r in sql_rules)):
+            raise ContractError(f"{path}: invalid legacy settings for {table}")
+        disabled_keys = set(switches)
         table_disabled_types = {k for k in disabled_keys if ":" not in str(k)}
 
         def _disabled(
@@ -305,7 +350,7 @@ def _migrate_config_file(data: dict, path: Path) -> Contract:
         ) -> str:
             return _legacy_severity(_sev, rule_type, column, default)
 
-        for raw in tc.get("sql_rules") or []:
+        for raw in sql_rules:
             name = str(raw.get("name") or "unnamed_sql")
             expect_raw = raw.get("expect", 0)
             expect = (
@@ -325,7 +370,6 @@ def _migrate_config_file(data: dict, path: Path) -> Contract:
                     enabled=not _disabled("sql", name),
                 )
             )
-        freshness = tc.get("freshness") or {}
         for column, override in freshness.items():
             specs.append(
                 RuleSpec(
@@ -343,12 +387,16 @@ def _migrate_config_file(data: dict, path: Path) -> Contract:
             rule_type, _, column = str(key).partition(":")
             if not column:
                 continue  # bare type disable is applied via _disabled()
-            if any(s.type == rule_type and s.column == column for s in specs):
+            if rule_type not in R.RULE_TYPES and column in R.RULE_TYPES:
+                rule_type, column = column, rule_type
+            if rule_type not in R.RULE_TYPES:
+                raise ContractError(f"{path}: unknown disabled rule in {table}")
+            if any(s.id == f"{rule_type}:{column}" for s in specs):
                 continue
             specs.append(
                 RuleSpec(
                     id=f"{rule_type}:{column}",
-                    type=rule_type if rule_type in R.RULE_TYPES else "not_null",
+                    type=rule_type,
                     column=column,
                     severity=_severity(rule_type, column, "medium"),
                     reason="migrated from .dqdoctor.yml disable_rules",
@@ -367,6 +415,6 @@ def _migrate_config_file(data: dict, path: Path) -> Contract:
     return Contract(
         version=1,
         datasource=data.get("db"),
-        generated_at=datetime.now().isoformat(timespec="seconds"),
+        generated_at=datetime.now(UTC).isoformat(timespec="seconds"),
         tables=tables,
     )

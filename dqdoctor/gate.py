@@ -29,6 +29,11 @@ def run_gate(
     max_failures: int = 0,
     fail_on: str = "low",
     out_path: str = "report.json",
+    *,
+    config_path: str | None = None,
+    as_table: str | None = None,
+    include_heuristic_fk: bool = True,
+    sql_timeout: float = 30.0,
 ) -> dict:
     """Run a contract check and enforce the gate; returns a per-table summary.
 
@@ -41,47 +46,57 @@ def run_gate(
     from dqdoctor.contract import ContractError, load_contract
     from dqdoctor.datasources import DatasourceError
     from dqdoctor.datasources import resolve as resolve_ds
-    from dqdoctor.engine import CheckEngine, decide_exit
+    from dqdoctor.engine import CheckEngine
     from dqdoctor.models import GatePolicy
-    from dqdoctor.outputs import write_json
+    from dqdoctor.outputs import run_summary, write_json
+    from dqdoctor.storage import check_paths
 
-    contract = None
-    if rules_path:
-        try:
-            contract = load_contract(Path(rules_path))
-        except ContractError as exc:
-            raise RunnerError(str(exc)) from exc
-    baseline = None
-    if baseline_path:
-        try:
-            baseline = baseline_mod.load_baseline(Path(baseline_path))
-        except (FileNotFoundError, ValueError) as exc:
-            raise RunnerError(f"baseline: {exc}") from exc
-    tables = None if all_tables else ([table_name] if table_name else None)
-    if tables is None and not all_tables:
-        raise RunnerError("Either table_name or all_tables must be set")
-
+    if as_table:
+        if table_name or all_tables:
+            raise RunnerError("as_table replaces table_name or all_tables.")
+        table_name = as_table
+    if table_name and all_tables:
+        raise RunnerError("Choose one of table_name or all_tables")
+    if not table_name and not all_tables and not rules_path:
+        raise RunnerError("Either table_name or all_tables must be set in explore mode")
     try:
-        ds = resolve_ds(source)
-        engine = CheckEngine(ds)
-        policy = GatePolicy(max_failures=max_failures, fail_on=fail_on,
-                            baseline_active=baseline is not None)
-        outcome = engine.run(
-            tables=tables, contract=contract,
-            explore=contract is None, baseline=baseline, policy=policy,
+        contract = load_contract(Path(rules_path)) if rules_path else None
+        baseline = baseline_mod.load_baseline(Path(baseline_path)) if baseline_path else None
+        tables = None
+        if table_name:
+            tables = [table_name]
+        elif not all_tables and contract:
+            tables = list(contract.tables)
+        config = Path(config_path) if config_path else None
+        ds = resolve_ds(source, config_path=config)
+        if as_table:
+            ds = ds.as_table(as_table)
+        check_paths([Path(out_path)], [
+            ds.spec.path, *(ds.spec.files or []), config or Path(".dqdoctor.yml"),
+            Path(rules_path) if rules_path else None,
+            Path(baseline_path) if baseline_path else None,
+        ])
+        engine = CheckEngine(
+            ds, include_heuristic_fk=include_heuristic_fk, sql_timeout=sql_timeout,
         )
-    except DatasourceError as exc:
+        policy = GatePolicy(max_failures=max_failures, fail_on=fail_on)
+        outcome = engine.run(
+            tables=tables, contract=contract, baseline=baseline, policy=policy,
+        )
+        write_json(outcome, Path(out_path))
+    except (ContractError, DatasourceError, OSError, ValueError) as exc:
         raise RunnerError(str(exc)) from exc
+    except Exception as exc:
+        raise RunnerError(f"Check execution failed ({type(exc).__name__})") from exc
 
-    write_json(outcome, Path(out_path))
-    code = decide_exit(outcome, policy, baseline)
-    if code == 2:
-        raise RunnerError(f"execution error ({len(outcome.rule_errors)} rule error(s))")
-    if code == 1:
-        counted = len(outcome.non_exempt_failures)
+    stats = run_summary(outcome)
+    if stats["exit_code"] == 2:
+        raise RunnerError(f"execution error ({stats['errors']} rule or relationship errors)")
+    if stats["exit_code"] == 1:
         raise QualityGateError(
-            f"{counted} non-exempt failure(s) or orphan relationship(s) exceed "
-            f"policy (max-failures={max_failures}, fail-on={fail_on})"
+            f"{stats['participating_failures']} counted rule failure(s), "
+            f"{stats['orphan_relationships']} orphan relationship(s) "
+            f"(max-failures={max_failures}, fail-on={fail_on})"
         )
     return summarize(outcome)
 
@@ -106,14 +121,14 @@ def summarize(outcome) -> dict:
 # ---------------------------------------------------------------------------
 # Airflow adapter (optional dependency; import-safe without Airflow).
 #
-# Airflow resolves the task callable by attribute name. The callable is
-# provided through __getattr__ so this module contains no directly defined
-# method of that protocol name; the body still delegates to run_gate.
 
 
 def _base_operator():
     try:
-        from airflow.models import BaseOperator
+        try:
+            from airflow.sdk import BaseOperator
+        except ImportError:
+            from airflow.models import BaseOperator
 
         return BaseOperator
     except ImportError:
@@ -126,7 +141,9 @@ _BASE_OPERATOR = _base_operator()
 class DQDoctorOperator(_BASE_OPERATOR):  # type: ignore[misc, valid-type]
     """Run dq-doctor checks as an Airflow task (all tables, then one gate)."""
 
-    template_fields = ("source", "table_name")
+    template_fields = (
+        "source", "table_name", "out", "rules_path", "baseline_path", "as_table", "config_path"
+    )
 
     def __init__(
         self,
@@ -138,6 +155,10 @@ class DQDoctorOperator(_BASE_OPERATOR):  # type: ignore[misc, valid-type]
         max_failures: int = 0,
         fail_on: str = "low",
         out: str = "report.json",
+        config_path: str | None = None,
+        as_table: str | None = None,
+        include_heuristic_fk: bool = True,
+        sql_timeout: float = 30.0,
         **kwargs,
     ):
         if _BASE_OPERATOR is not object:
@@ -151,6 +172,10 @@ class DQDoctorOperator(_BASE_OPERATOR):  # type: ignore[misc, valid-type]
         self.max_failures = max_failures
         self.fail_on = fail_on
         self.out = out
+        self.config_path = config_path
+        self.as_table = as_table
+        self.include_heuristic_fk = include_heuristic_fk
+        self.sql_timeout = sql_timeout
 
     def task_settings(self) -> dict:
         """Settings mapping for the shared gate runner."""
@@ -163,6 +188,10 @@ class DQDoctorOperator(_BASE_OPERATOR):  # type: ignore[misc, valid-type]
             "max_failures": self.max_failures,
             "fail_on": self.fail_on,
             "out_path": self.out,
+            "config_path": self.config_path,
+            "as_table": self.as_table,
+            "include_heuristic_fk": self.include_heuristic_fk,
+            "sql_timeout": self.sql_timeout,
         }
 
     def _task_body(self, context=None) -> dict:

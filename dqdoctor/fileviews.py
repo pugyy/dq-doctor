@@ -55,14 +55,15 @@ def view_name_for(f: Path) -> str:
 def unique_view_name(f: Path, taken: set[str]) -> str:
     """Collision-free view name for a file given the names already used."""
     base = view_name_for(f)
-    if base not in taken:
+    used = {name.casefold() for name in taken}
+    if base.casefold() not in used:
         return base
     suffix = re.sub(r"[^A-Za-z0-9_]", "", f.suffix.lower().lstrip(".")) or "file"
     candidate = base + "_" + suffix
-    if candidate not in taken:
+    if candidate.casefold() not in used:
         return candidate
     index = 2
-    while f"{candidate}{index}" in taken:
+    while f"{candidate}{index}".casefold() in used:
         index += 1
     return f"{candidate}{index}"
 
@@ -72,17 +73,18 @@ def _path_literal(f: Path) -> str:
     return "'" + str(f.resolve()).replace("'", "''") + "'"
 
 
-def register_file_views(con, files: list[Path]) -> list[str]:
+def register_file_views(con, files: list[Path], logical_name: str | None = None) -> list[str]:
     """Create one view per file; returns the view names actually used."""
     names: list[str] = []
     taken: set[str] = set()
     for f in files:
-        name = unique_view_name(f, taken)
+        name = logical_name or unique_view_name(f, taken)
         taken.add(name)
         reader = READERS[f.suffix.lower()]
         escaped = _path_literal(f)
+        quoted = name.replace('"', '""')
         con.execute(
-            'CREATE VIEW "' + name + '" AS SELECT * FROM ' + reader + "(" + escaped + ")"
+            'CREATE VIEW "' + quoted + '" AS SELECT * FROM ' + reader + "(" + escaped + ")"
         )
         names.append(name)
     return names

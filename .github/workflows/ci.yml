@@ -6,9 +6,13 @@ on:
   pull_request:
     branches: ["**"]
 
+permissions:
+  contents: read
+
 jobs:
   test:
     name: test (${{ matrix.os }}, ${{ matrix.python-version }})
+    timeout-minutes: 20
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -17,10 +21,12 @@ jobs:
         python-version: ["3.12", "3.13", "3.14"]
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
 
@@ -43,11 +49,24 @@ jobs:
           dqdoctor demo --dirty --output smoke.duckdb
           dqdoctor tables --db smoke.duckdb
           dqdoctor rules-init --db smoke.duckdb --all-tables --out c.yml
+          dqdoctor validate --rules c.yml
           set +e
-          dqdoctor check --db smoke.duckdb --all-tables --rules c.yml --out r.html --json r.json --ci
+          dqdoctor check --rules c.yml --out r.html --json r.json --junit r.xml --no-split --ci
           gate=$?
           set -e
           test "$gate" = "1" || (echo "expected gate exit 1, got $gate"; exit 1)
+          python - <<'PY'
+          import json
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          summary = json.loads(Path("r.json").read_bytes())["summary"]
+          assert summary["exit_code"] == 1 and summary["verdict"] == "blocked", summary
+          assert summary["errors"] == 0 and summary["orphan_relationships"] == 1, summary
+          root = ET.parse("r.xml").getroot()
+          assert int(root.get("failures")) == len(root.findall(".//failure")) == 2
+          assert Path("r.html").stat().st_size > 0
+          PY
           set +e
           dqdoctor check --db smoke.duckdb --all-tables --rules missing.yml > /dev/null 2>&1
           missing=$?
@@ -59,13 +78,32 @@ jobs:
 
       - name: Upload coverage
         if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage-report
           path: coverage.xml
 
+  compatibility:
+    name: Minimum core dependencies
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Exercise the oldest supported DuckDB, Typer and Pydantic
+        run: |
+          python -m pip install -e ".[dev,sql]" duckdb==1.1.0 typer==0.16.1 pydantic==2.7.0 sqlalchemy==2.0.36
+          python -m pip check
+          dqdoctor --version
+          python -m pytest tests/ -q --no-cov
+
   integration:
     name: SQL backends (PostgreSQL + MySQL)
+    timeout-minutes: 20
     runs-on: ubuntu-latest
 
     services:
@@ -99,10 +137,12 @@ jobs:
           --health-retries 5
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up Python 3.12
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
@@ -118,14 +158,19 @@ jobs:
           DQTEST_MYSQL_ADMIN: mysql://root:dqtest@127.0.0.1:3306/mysql
           # live tests fail (not skip) when a service is unreachable
           DQ_LIVE_REQUIRED: "1"
-        run: pytest tests/test_backends.py tests/test_live_backends.py -v --no-cov
+        run: >-
+          pytest tests/test_backends.py tests/test_live_backends.py
+          tests/test_backend_resilience.py -v --no-cov
 
   build:
     name: build wheel + sdist and install from wheel
+    timeout-minutes: 20
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - name: Build
@@ -139,4 +184,8 @@ jobs:
           /tmp/clean/bin/dqdoctor --version
           cd /tmp && /tmp/clean/bin/dqdoctor demo --dirty --output clean.duckdb
           /tmp/clean/bin/dqdoctor rules-init --db clean.duckdb --all-tables --out c.yml
+          /tmp/clean/bin/dqdoctor validate --rules c.yml
           /tmp/clean/bin/dqdoctor export --rules c.yml --format dbt --out s.yml
+          /tmp/clean/bin/dqdoctor check --rules c.yml --no-split --json run.json --junit run.xml
+          test -s report.html && test -s run.json && test -s run.xml
+          /tmp/clean/bin/pip check

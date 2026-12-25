@@ -71,3 +71,42 @@ def test_million_row_profile_is_batched(tmp_root):
         assert connection.query_count <= 12, connection.query_count
     finally:
         connection.close()
+
+
+def test_many_text_columns_batch_enumerations_and_samples(tmp_root):
+    path = tmp_root / "strings.duckdb"
+    fields = [f"concat('s', i%{8 if i < 16 else 1000}) AS c{i}" for i in range(40)]
+    with duckdb.connect(str(path)) as raw:
+        stmt = "CREATE TABLE strings AS SELECT " + ", ".join(fields)
+        raw.execute(stmt + " FROM range(2000) t(i)")
+    ds = DataSource(parse_spec(str(path)))
+    con = ds.open()
+    try:
+        profile = profile_table(con, ds.describe(), "strings")
+        assert profile.row_count == 2000
+        assert con.query_count == 5
+        for index, col in enumerate(profile.columns):
+            if index < 16:
+                assert col.distinct_values == [f"s{n}" for n in range(8)]
+            else:
+                assert col.distinct_count == 1000
+                assert not col.distinct_values and len(col.sample_values) == 10
+    finally:
+        con.close()
+
+
+def test_ultra_wide_profile_counts_across_chunk_boundaries(tmp_root):
+    path = tmp_root / "wide.duckdb"
+    columns = [f"i+{i} AS c{i}" for i in range(512)]
+    with duckdb.connect(str(path)) as raw:
+        raw.execute("CREATE TABLE wide AS SELECT " + ", ".join(columns) + " FROM range(1000) t(i)")
+    ds = DataSource(parse_spec(str(path)))
+    con = ds.open()
+    try:
+        profile = profile_table(con, ds.describe(), "wide")
+        assert con.query_count == 17
+        assert len(profile.columns) == 512
+        for i, col in enumerate(profile.columns):
+            assert (col.min_value, col.max_value, col.distinct_count) == (i, i + 999, 1000)
+    finally:
+        con.close()

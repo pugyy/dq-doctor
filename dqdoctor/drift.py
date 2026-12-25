@@ -6,6 +6,7 @@ from pathlib import Path
 from pydantic import BaseModel
 
 from dqdoctor.models import TableProfile
+from dqdoctor.storage import read_text
 
 
 class ColumnDrift(BaseModel):
@@ -26,13 +27,14 @@ class DriftResult(BaseModel):
 
 
 def save_profile(profile: TableProfile, path: Path) -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(profile.model_dump_json(indent=2), encoding="utf-8")
-    return path
+    from dqdoctor.outputs import json_safe_profile
+    from dqdoctor.storage import atomic_write
+
+    return atomic_write(path, json_safe_profile(profile))
 
 
 def load_profile(path: Path) -> TableProfile:
-    return TableProfile.model_validate_json(path.read_text(encoding="utf-8"))
+    return TableProfile.model_validate_json(read_text(path))
 
 
 def compare_profiles(
@@ -94,11 +96,12 @@ def compare_profiles(
                 change=(f"distinct rate changed from {oc.distinct_rate:.2%} "
                         f"to {nc.distinct_rate:.2%}"),
                 severity="medium"))
-        if oc.dtype != nc.dtype:
+        before, after = oc.declared_type or oc.dtype, nc.declared_type or nc.dtype
+        if before != after:
             drifts.append(ColumnDrift(
-                column=name, metric="dtype", old_value=oc.dtype,
-                new_value=nc.dtype,
-                change=f"type changed from {oc.dtype} to {nc.dtype}",
+                column=name, metric="dtype", old_value=before,
+                new_value=after,
+                change=f"type changed from {before} to {after}",
                 severity="high"))
 
     high = sum(1 for d in drifts if d.severity == "high")
