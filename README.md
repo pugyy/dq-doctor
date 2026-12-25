@@ -6,6 +6,7 @@
 </p>
 
 <p align="center">
+  <a href="https://pypi.org/project/dq-doctor/"><img alt="PyPI · pip install dq-doctor" src="https://img.shields.io/badge/PyPI-pip%20install%20dq--doctor-2267a5?logo=pypi&amp;logoColor=white"></a>
   <a href="https://github.com/pugyy/dq-doctor/releases/latest"><img alt="GitHub release" src="https://img.shields.io/github/v/release/pugyy/dq-doctor?color=087569"></a>
   <a href="https://github.com/pugyy/dq-doctor/actions/workflows/ci.yml"><img alt="CI on main" src="https://github.com/pugyy/dq-doctor/actions/workflows/ci.yml/badge.svg?branch=main"></a>
   <a href="pyproject.toml"><img alt="Python 3.12+" src="https://img.shields.io/badge/python-3.12%2B-3776ab"></a>
@@ -40,10 +41,10 @@ dq-doctor checks new batches against an editable YAML or JSON contract. You can 
 
 ### Quickstart
 
-Install the [v1.1.0 GitHub release](https://github.com/pugyy/dq-doctor/releases/tag/v1.1.0) in a Python 3.12+ environment. Run the demo in an empty directory.
+Install from [PyPI](https://pypi.org/project/dq-doctor/) in a Python 3.12+ environment. Run the demo in an empty directory.
 
 ```bash
-python -m pip install https://github.com/pugyy/dq-doctor/releases/download/v1.1.0/dq_doctor-1.1.0-py3-none-any.whl
+python -m pip install -U dq-doctor
 dqdoctor doctor
 dqdoctor demo --dirty
 dqdoctor rules-init --db dirty.duckdb --all-tables --out contract.yml
@@ -130,7 +131,7 @@ Capture once after reviewing the failures. A scheduled job should read the accep
 
 ### Connect and automate
 
-Install just the extras you use from this checkout. Choose `python -m pip install ".[sql]"` for PostgreSQL/MySQL, `".[mcp]"` for MCP or `".[dashboard]"` for the local report viewer. To install a downloaded wheel with SQL support, run `python -m pip install "./dq_doctor-1.1.0-py3-none-any.whl[sql]"`.
+For PostgreSQL or MySQL, run `python -m pip install -U "dq-doctor[sql]"`. Use `dq-doctor[mcp]` for MCP or `dq-doctor[dashboard]` for the local report viewer. To pin this release in CI, use `dq-doctor==1.1.0` or download the [wheel and checksums](https://github.com/pugyy/dq-doctor/releases/tag/v1.1.0).
 
 ```yaml
 # .dqdoctor.yml
@@ -155,7 +156,7 @@ The last two commands are separate server entry points. MCP exposes `list_datase
 
 ### Install prompt for an AI coding agent
 
-> Use Python 3.12 or later in an isolated environment. Install the v1.1.0 wheel linked in the quickstart. Run `dqdoctor doctor` and the dirty demo in an empty working directory. Use `rules-init`, `validate` and `check --ci` with HTML, JSON and JUnit outputs. Verify exit 1 and the two expected issues. Keep existing contracts intact. Ask for a reviewed data source before using production data.
+> In an isolated Python 3.12+ environment, install with `python -m pip install dq-doctor==1.1.0`. Run `dqdoctor doctor` and the dirty demo in an empty working directory. Use `rules-init`, `validate` and `check --ci` with HTML, JSON and JUnit outputs. Verify exit 1 and the two expected issues. Keep existing contracts intact. Ask for a reviewed data source before using production data.
 
 [Configuration](docs/config.md) · [PostgreSQL and MySQL](docs/postgres-mysql.md) · [Exports](docs/exporters.md) · [Architecture](docs/architecture.md) · [Migration](docs/migration-1.0.md) · [Changelog](CHANGELOG.md)
 
@@ -176,10 +177,10 @@ dq-doctor 用同一份 YAML 或 JSON 契约逐批检查数据。已审核的问�
 
 ### 快速上手
 
-在独立的 Python 3.12+ 环境中安装 [GitHub v1.1.0 发行包](https://github.com/pugyy/dq-doctor/releases/tag/v1.1.0)。在空目录运行下面的命令，生成故意带问题的演示数据。
+在独立的 Python 3.12+ 环境中从 [PyPI](https://pypi.org/project/dq-doctor/) 安装。在空目录运行下面的命令，生成带有两类问题的演示数据。
 
 ```bash
-python -m pip install https://github.com/pugyy/dq-doctor/releases/download/v1.1.0/dq_doctor-1.1.0-py3-none-any.whl
+python -m pip install -U dq-doctor
 dqdoctor doctor
 dqdoctor demo --dirty
 dqdoctor rules-init --db dirty.duckdb --all-tables --out contract.yml
@@ -266,7 +267,7 @@ dqdoctor check --db today.duckdb --rules checks.yml --baseline accepted.json --c
 
 ### 接入数据库和调度系统
 
-按需安装扩展。`python -m pip install ".[sql]"` 安装数据库驱动，`".[mcp]"` 用于 MCP，`".[dashboard]"` 用于本地报告查看器。下载发行包后也可以直接运行 `python -m pip install "./dq_doctor-1.1.0-py3-none-any.whl[sql]"` 安装 SQL 扩展。
+连接 PostgreSQL 或 MySQL 时，运行 `python -m pip install -U "dq-doctor[sql]"`。MCP 和本地报告查看器分别使用 `dq-doctor[mcp]` 和 `dq-doctor[dashboard]`。在 CI 中可用 `dq-doctor==1.1.0` 固定版本，也可获取 [wheel 和校验值](https://github.com/pugyy/dq-doctor/releases/tag/v1.1.0)。
 
 ```yaml
 # .dqdoctor.yml
@@ -291,6 +292,6 @@ dqdoctor mcp --config .dqdoctor.yml
 
 ### AI 编程助手安装提示词
 
-> 请用 Python 3.12 或更高版本建立独立环境，用上方快速上手中的 v1.1.0 wheel 安装 dq-doctor。在空工作目录运行 `dqdoctor doctor` 和带脏数据的演示，依次执行 `rules-init`、`validate`、`check --ci`，生成 HTML、JSON 和 JUnit 报告。核对退出码 1 和两项预期异常，保留现有契约。接入生产数据前请先确认数据源和规则范围。
+> 请用 Python 3.12 或更高版本建立独立环境，运行 `python -m pip install dq-doctor==1.1.0`。在空工作目录运行 `dqdoctor doctor` 和带脏数据的演示，依次执行 `rules-init`、`validate`、`check --ci`，生成 HTML、JSON 和 JUnit 报告。核对退出码 1 和两项预期异常，保留现有契约。接入生产数据前请先确认数据源和规则范围。
 
 [配置](docs/config.md) · [PostgreSQL 和 MySQL](docs/postgres-mysql.md) · [导出](docs/exporters.md) · [架构](docs/architecture.md) · [升级与迁移](docs/migration-1.0.md) · [使用边界](docs/limitations.md) · [更新记录](CHANGELOG.md)

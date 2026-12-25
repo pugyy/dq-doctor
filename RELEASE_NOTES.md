@@ -1,6 +1,6 @@
 # dq-doctor 1.1.0
 
-[English](#english) · [简体中文](#简体中文) · [Changelog](https://github.com/pugyy/dq-doctor/blob/v1.1.0/CHANGELOG.md)
+[English](#english) · [简体中文](#简体中文) · [PyPI](https://pypi.org/project/dq-doctor/1.1.0/) · [Changelog](https://github.com/pugyy/dq-doctor/blob/v1.1.0/CHANGELOG.md)
 
 ## English
 
@@ -21,7 +21,7 @@ The contract supports 13 rule types, including null-rate limits, composite uniqu
 ### Install and run
 
 ```bash
-python -m pip install https://github.com/pugyy/dq-doctor/releases/download/v1.1.0/dq_doctor-1.1.0-py3-none-any.whl
+python -m pip install dq-doctor==1.1.0
 dqdoctor demo --dirty
 dqdoctor rules-init --db dirty.duckdb --all-tables
 dqdoctor validate --rules contract.yml
