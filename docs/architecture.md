@@ -20,6 +20,11 @@ known failures   → Baseline                         ├─ run_summary / decid
 6. `scoring` calculates weighted scores. `baseline` classifies changes, preserving failed statuses. `decide_exit` applies execution errors first, qualifying rule failures second and independent relationship failures third.
 7. `outputs` builds redacted JSON, self-contained HTML and JUnit XML. Writers replace each file only after a successful write. The combined JSON is the preferred input for downstream jobs.
 
+File views read each selected path literally, including names such as `orders[1].csv`.
+DuckDB's automatic Hive partition detection is disabled for these views. The schema
+and values come from the file, so a directory named `status=paid` cannot supply or
+replace a `status` column.
+
 ## Interpretation
 
 | Status | Score | Gate |

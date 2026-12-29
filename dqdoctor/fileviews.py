@@ -15,6 +15,7 @@ No other text varies, and no other module renders values into SQL text.
 """
 from __future__ import annotations
 
+import glob
 import re
 from pathlib import Path
 
@@ -69,8 +70,8 @@ def unique_view_name(f: Path, taken: set[str]) -> str:
 
 
 def _path_literal(f: Path) -> str:
-    """Escaped SQL string literal for a local, operator-selected file path."""
-    return "'" + str(f.resolve()).replace("'", "''") + "'"
+    """Quote one literal path for both DuckDB's file glob and the SQL string."""
+    return "'" + glob.escape(str(f.resolve())).replace("'", "''") + "'"
 
 
 def register_file_views(con, files: list[Path], logical_name: str | None = None) -> list[str]:
@@ -83,8 +84,10 @@ def register_file_views(con, files: list[Path], logical_name: str | None = None)
         reader = READERS[f.suffix.lower()]
         escaped = _path_literal(f)
         quoted = name.replace('"', '""')
+        # A directory such as status=paid must not replace the file's status column.
         con.execute(
-            'CREATE VIEW "' + quoted + '" AS SELECT * FROM ' + reader + "(" + escaped + ")"
+            'CREATE VIEW "' + quoted + '" AS SELECT * FROM ' + reader
+            + "(" + escaped + ", hive_partitioning=false)"
         )
         names.append(name)
     return names
