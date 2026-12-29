@@ -47,6 +47,39 @@ def test_batch_identity_across_files(batches):
         resolve(".").as_table("orders")
 
 
+@pytest.mark.parametrize("filename", ["orders[1].csv", "status=paid/orders.csv"])
+def test_gate_checks_rows_in_the_selected_file(tmp_path, monkeypatch, filename):
+    monkeypatch.chdir(tmp_path)
+    Path("rules.yml").write_text(
+        """version: 1
+tables:
+  orders:
+    rules:
+      - id: order_state
+        type: accepted_values
+        column: status
+        severity: high
+        params: {values: [paid], null_policy: fail}
+"""
+    )
+    # A glob match or a Hive partition value would both hide the two bad rows.
+    Path("orders1.csv").write_text("id,status\n1,paid\n2,paid\n")
+    source = Path(filename)
+    source.parent.mkdir(exist_ok=True)
+    source.write_text("id,status\n1,paid\n2,void\n3,\n")
+    args = [
+        "check", "--db", filename, "--as-table", "orders", "--rules", "rules.yml",
+        "--ci", "--no-html", "--no-split", "--json", "job.json",
+    ]
+    result = runner.invoke(app, args)
+    assert result.exit_code == 1, result.output
+    report = json.loads(Path("job.json").read_bytes())
+    assert report["summary"]["verdict"] == "blocked"
+    rule = report["tables"][0]["rule_results"][0]
+    assert rule["rule_id"] == "orders/order_state"
+    assert (rule["failed_count"], rule["total_count"]) == (2, 3)
+
+
 def test_semantic_contract_comparison(batches):
     original = load_contract(batches)
     newer = Path("next.yml")

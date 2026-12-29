@@ -65,6 +65,8 @@ dqdoctor check --db incoming/orders_20261225.parquet --as-table orders --rules o
 
 `--as-table` maps exactly one file to a logical table. A directory creates separate views for its supported files. Inspect names with `dqdoctor tables --db incoming`. Write reports outside input directories so that JSON outputs do not become input on the next run.
 
+File paths are literal. The checker uses the columns in each file and ignores Hive partition values in directory names such as `status=paid`.
+
 ### Review the contract
 
 ```yaml
@@ -200,6 +202,8 @@ dqdoctor check --db incoming/orders_20261225.parquet --as-table orders --rules o
 ```
 
 `--as-table` 把单个新文件映射到契约中的逻辑表名。目录数据源会为每个支持的文件建立独立视图，可用 `dqdoctor tables --db incoming` 查看表名。报告应放在输入目录外，以免下一批把 JSON 报告当成输入数据。
+
+文件路径按字面读取。检查只使用文件内的列，不会从 `status=paid` 等目录名推断 Hive 分区值。
 
 ### 契约示例
 
